@@ -1,15 +1,34 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/supersocks/dark.svg">
+  <img src=".github/supersocks/light.svg" alt="Two interlocking links drawn in ASCII" width="420">
+</picture>
+
 # Supersocks URL Scraper
 
-[![Python >=3.10](https://img.shields.io/badge/python-%3E%3D3.10-blue)](pyproject.toml)
-[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-informational)](pyproject.toml)
-[![License MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Repository](https://img.shields.io/badge/repository-GitHub-black)](https://github.com/iamsupersocks/supersocks-url-scraper)
+**Turn a URL into readable JSON or Markdown and see when the result is incomplete.**
 
-> **Turn a URL into usable context.**
+Start locally with an HTTP(S) URL. The result includes a title, content type, summary, fetch route and warnings for partial reads.
 
-Give the package an HTTP(S) URL and get back a small JSON or Markdown contract with the title, content type, readable summary, selected fetch route, and warnings when the read is partial.
+<p>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-%3E%3D3.10-blue?style=flat-square" alt="Python &gt;=3.10"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-0.2.0-informational?style=flat-square" alt="Version 0.2.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="License MIT"></a>
+</p>
 
-🌐 [Repository](https://github.com/iamsupersocks/supersocks-url-scraper) · 🧩 JSON + Markdown · 🔒 Local-first by default · 📄 MIT
+<p><strong><a href="#quick-start">Try your first URL →</a></strong></p>
+
+<p>
+  <a href="#install">Install</a> ·
+  <a href="#cli-usage">CLI</a> ·
+  <a href="#python-usage">Python</a> ·
+  <a href="#http-service">HTTP service</a> ·
+  <a href="#architecture-diagrams">Architecture</a> ·
+  <a href="#limitations">Limitations</a>
+</p>
+
+</div>
 
 It starts dependency-light for normal pages, then can opt into article/PDF extraction, office-document Markdown via AnyDoc, local pdf-inspector classification, CloakBrowser rendering, public archive/cache lookups, a metadata-only routing strategy cache, and a tiny HTTP service. It is not a hosted bypass service and ships no credentials, browser profiles, vendor-specific LLM SDK, or universal paywall guarantee.
 
