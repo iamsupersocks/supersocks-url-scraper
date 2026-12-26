@@ -5,7 +5,7 @@ import json
 import re
 import socket
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -28,11 +28,12 @@ from .documents import (
 from .documents.detect import is_html_magic, is_image_magic
 from .html_content import (
     JS_REASON,
+    PageScan,
     merge_tables,
     missing_content,
-    needs_javascript,
     next_page_url,
     prepare_markup,
+    scan_page,
     text_for_summary,
     without_table_rows,
 )
@@ -81,6 +82,7 @@ class ArticleContent:
     text: str
     method: str
     tables_read: bool = True
+    page: PageScan | None = None
 
 
 @dataclass(frozen=True)
@@ -186,20 +188,25 @@ def extract_jsonld(markup: str, length: int) -> tuple[str, str]:
     return "", ""
 
 
-def extract_published_at(markup: str) -> str:
-    """Publication date declared by the page; article extractors leave the byline out."""
-    value = meta_content(markup, prop="article:published_time")
-    if value:
-        return value
-    for item in iter_jsonld(markup):
-        types = item.get("@type") if isinstance(item.get("@type"), list) else [item.get("@type")]
-        if any(str(kind).lower() in ARTICLE_TYPES for kind in types) and isinstance(item.get("datePublished"), str):
-            return clean_text(item["datePublished"], 80)
-    for tag in re.findall(r"<time\b[^>]{0,1000}>", markup, re.I):
-        stamp = re.search(r"\bdatetime\s*=\s*[\"']([^\"']{4,40})[\"']", tag, re.I)
-        if stamp and re.search(r"\bdatePublished\b|\bpubdate\b", tag, re.I):
-            return clean_text(stamp.group(1))
-    return ""
+def extract_published_at(page: PageScan) -> str:
+    """Publication date declared for the page itself; empty when several articles are listed."""
+    if page.declared_date:
+        dates = [page.declared_date]
+    elif page.published:
+        dates = page.published
+    else:
+        dates = [
+            item["datePublished"]
+            for raw in page.json_ld
+            for item in iter_jsonld(f'<script type="application/ld+json">{raw}</script>')
+            if isinstance(item.get("datePublished"), str)
+            and any(
+                str(kind).lower() in ARTICLE_TYPES
+                for kind in (item["@type"] if isinstance(item.get("@type"), list) else [item.get("@type")])
+            )
+        ]
+    declared = {clean_text(date, 80) for date in dates if date.strip()}
+    return declared.pop() if len(declared) == 1 else ""
 
 
 def extract_title(markup: str) -> str:
@@ -560,7 +567,9 @@ def extract_article(markup: str, url: str) -> ArticleContent:
     if prepared.tables:
         text = merge_tables(text, _extract_text(prepared.marked, url).text, prepared.tables)
     title = better_title_from_markup(markup, article.title) or article.title or extract_title(markup) or None
-    return ArticleContent(title=title, text=text, method=article.method, tables_read=prepared.tables_read)
+    return ArticleContent(
+        title=title, text=text, method=article.method, tables_read=prepared.tables_read, page=scan_page(markup)
+    )
 
 
 def article_unusable_reason(article: ArticleContent, resource: FetchedResource) -> str | None:
@@ -572,7 +581,7 @@ def article_unusable_reason(article: ArticleContent, resource: FetchedResource) 
     if reason:
         return reason
     # A browser already ran the scripts, so what it returned is the page.
-    if _fetch_method(resource) not in {"cloak", "cloak-profile", "browser"} and needs_javascript(resource.text, article.text):
+    if article.page and article.page.needs_javascript and _fetch_method(resource) not in {"cloak", "cloak-profile", "browser"}:
         return JS_REASON
     return None
 
@@ -1108,7 +1117,7 @@ def read_url(
         if is_generic_title(article.title) or "legifrance.gouv.fr" in normalize_domain(resource.final_url):
             first_line = next((line.strip(" -") for line in article.text.splitlines() if line.strip(" -")), "")
             if first_line.lower().startswith("article "):
-                article = ArticleContent(title=_trim(first_line, 180), text=article.text, method=article.method)
+                article = replace(article, title=_trim(first_line, 180))
         reason = article_unusable_reason(article, resource)
 
         # Second-stage fallback: many publishers return HTTP 200
@@ -1187,14 +1196,15 @@ def read_url(
             warnings.append(f"local extractive summary (method={article.method})")
         elif any(w.startswith("external summary provider failed;") for w in warnings):
             warnings.append(f"local extractive summary (method={article.method})")
-        missing = missing_content(resource.text, article.text, tables_read=article.tables_read)
+        page = article.page or scan_page(resource.text)
+        missing = missing_content(page, article.text, tables_read=article.tables_read)
         warnings.extend(f"incomplete read: {item}" for item in missing)
-        next_page = next_page_url(resource.text, resource.final_url)
+        next_page = next_page_url(page.links, resource.final_url)
         if next_page:
             warnings.append(f"more pages exist, only this one was read (next: {next_page})")
         _record_final_strategy(strategy_cache_path, url, resource)
         payload = {"url": resource.final_url, "content_type": "article", "title": article.title or extract_title(resource.text) or None, "summary": summary, "length": max_chars, "fetch_method": fetch_method, "status": "ok" if summary and not missing else "partial", "warnings": warnings, "image_url": extract_image_url(resource.text) or None}
-        published_at = extract_published_at(resource.text)
+        published_at = extract_published_at(page)
         if published_at:
             payload["published_at"] = published_at
         if include_content:

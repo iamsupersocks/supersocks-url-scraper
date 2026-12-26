@@ -84,7 +84,7 @@ curl -s http://127.0.0.1:8768/summarize \
   - JSON-LD article objects
   - trafilatura/readability/BeautifulSoup when optional article extras are installed
   - readable `<p>` paragraphs or regex fallback without extras
-- Keeps web page tables and fact boxes as Markdown tables in `content` (`article` extra), and the dates written in the text.
+- Keeps web page tables, fact boxes included (`<table>`, or `<dl>` in a sidebar), as Markdown tables in `content` (`article` extra), and the dates written in the text.
 - PDF text extraction via optional pdf-inspector + PyMuPDF (local OSS only; no cloud OCR).
 - Office/document conversion to GitHub-Flavored Markdown via optional `firecrawl-anydoc` (`documents` extra).
 - Deterministic placeholder descriptions for images when no vision model is configured.
@@ -206,9 +206,9 @@ The basic scraper intentionally starts without a browser. With `browser_fallback
 
 When that happens, check the `status` and `warnings` fields. An article read is `partial` instead of `ok` when:
 
-- the page content is built by JavaScript and almost nothing could be read (the browser fallback is tried when enabled; archives are not);
+- the page content is built by JavaScript and its main area is empty (the browser fallback is tried when enabled; archives are not);
 - no readable text was found;
-- only a small part of the visible text was extracted (`incomplete read: …`);
+- less than 15% of the visible text of a page of 1,500 characters or more was extracted (`incomplete read: …`);
 - the page has tables and the `article` extra is not installed (`incomplete read: …`).
 
 A `partial` result can still carry a usable `summary` and `content`. When a page is one numbered part of a longer list, `status` stays `ok` and a `more pages exist…` warning gives the next URL; the reader does not follow it.
@@ -623,7 +623,7 @@ Response shape:
 }
 ```
 
-Optional social fields may also appear when routing matches: `platform`, `author`, `published_at`, `duration`, `transcript`, `transcript_source`. `published_at` is also returned for articles whose page declares a publication date. Existing fields remain stable.
+Optional social fields may also appear when routing matches: `platform`, `author`, `published_at`, `duration`, `transcript`, `transcript_source`. `published_at` is also returned for articles whose page declares one single publication date. Existing fields remain stable.
 ## Python usage
 
 ```python
