@@ -189,6 +189,34 @@ def test_link_bars_and_hidden_tables_are_not_reported(read, table: str) -> None:
     assert not any("incomplete read" in warning for warning in result["warnings"])
 
 
+@pytest.mark.usefixtures("article_extra")
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        "<article class='post category-juridique tag-rgpd'>{}</article>",
+        "<div id='page' class='site cookies-not-set'><h1>Aide</h1>{}</div>",
+        "<main><h1>Politique de cookies</h1><div class='cookie-policy'>{}</div></main>",
+        "<article>{}</article>",
+    ],
+)
+def test_table_is_kept_when_only_a_class_name_looks_like_a_banner(read, wrap: str) -> None:
+    result = read(page(wrap.format(f"<p>{P1}</p><p>{P2}</p>{INCOME}")))
+    assert "| 1 personne | 17 363 € | 22 259 € |" in result["content"]
+
+
+def test_only_a_block_apart_from_the_article_is_a_banner() -> None:
+    size = len(P1)
+    assert scan_page(f"<div class='cookies-not-set'><h1></h1><p>{P1}</p></div>").visible == size
+    assert scan_page(f"<main><div class='cookie-policy'><p>{P1}</p></div></main>").visible == size
+    assert scan_page(f"<div class='cookie-banner'><p>{P2}</p></div><p>{P1}</p>").visible == size
+
+
+@pytest.mark.usefixtures("article_extra")
+def test_sortable_column_names_are_kept(read) -> None:
+    table = "<table><tr><th><button>Commune</button></th><th><button>Montant</button></th></tr><tr><td>Aubas</td><td>12 €</td></tr></table>"
+    assert "| Commune | Montant |" in read(page(f"<main><p>{P1}</p>{table}<p>{P2}</p></main>"))["content"]
+
+
 WIDE = "<tr>" + "<td colspan=200></td>" * 300 + "<td>x</td></tr>"
 HOSTILE_TABLES = {
     "colspan": "<table><tr><td colspan=999999999 rowspan=999999999>large</td><td>1</td></tr>" + "<tr><td>x</td><td>y</td></tr>" * 3000 + "</table>",
@@ -268,6 +296,7 @@ def test_declared_publication_date_is_returned(read, extra: str) -> None:
     [
         "<div class='comments'><time itemprop='datePublished' datetime='2019-01-01'>2019</time></div>",
         "<div class='card'><a href='/b'>Autre billet</a> <time itemprop='datePublished' datetime='2019-05-05'>2019</time></div>",
+        "<ul class='wp-block-post-template'><li><div class='wp-block-post-date'><time datetime='2025-01-04'>4 janvier</time></div></li></ul>",
         "<p>Réunion publique le <time datetime='2026-03-03'>3 mars 2026</time>.</p>",
         "<time itemprop='datePublished' datetime='2026-01-01'>1</time><time itemprop='datePublished' datetime='2026-01-02'>2</time>",
         '<script type="application/ld+json">[{"@type":"BlogPosting","datePublished":"2026-01-01"},{"@type":"BlogPosting","datePublished":"2026-01-02"}]</script>',
@@ -306,7 +335,9 @@ def test_page_read_almost_empty_is_partial(read, name: str) -> None:
 
 def test_long_title_alone_is_not_a_read(read) -> None:
     title = "Portail des démarches en ligne de la communauté de communes, services aux habitants et aux entreprises"
-    assert read(page(f"<div id='root'></div>{APP}", head=f"<title>{title}</title>"))["status"] == "partial"
+    for body in ("", "Chargement de l'application…", f"<h1>{title}</h1>", "<footer>© 2026 Val d'Exemple</footer>", "<button>Se connecter</button>"):
+        result = read(page(f"<div id='root'>{body}</div>{APP}", head=f"<title>{title}</title>"))
+        assert result["status"] == "partial", body
 
 
 def test_very_short_page_with_a_script_is_partial_but_keeps_its_text(read) -> None:

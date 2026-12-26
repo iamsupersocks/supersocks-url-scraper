@@ -206,8 +206,8 @@ The basic scraper intentionally starts without a browser. With `browser_fallback
 
 When that happens, check the `status` and `warnings` fields. An article read is `partial` instead of `ok` when almost nothing could be read:
 
-- no readable text was found (the page title alone does not count);
-- fewer than 80 characters were read from a page that uses scripts, or that shows 1,500 characters or more.
+- no readable text was found;
+- fewer than 80 characters, page title aside, were read from a page that uses scripts, or that shows 1,500 characters or more.
 
 The text that was read stays in `summary` and `content`. The browser fallback is tried when you enabled it; archives are not. A complete page of fewer than 80 characters is also `partial` when it uses scripts, and an empty application that shows a longer footer or cookie banner is still `ok`.
 

@@ -145,6 +145,11 @@ class _PageTables:
         self._outer = {table: next(table.iterancestors("table"), None) for table in self.tables}
         self._holds_table = {outer for outer in self._outer.values() if outer is not None}
         self._noise: dict[Any, bool] = {}
+        self._holds_content: set[Any] = set()  # blocks around the article, whatever their class names say
+        for node in root.iter("h1", "main", "article"):
+            while node is not None and node not in self._holds_content:
+                self._holds_content.add(node)
+                node = node.getparent()
         self._layout: dict[Any, bool] = {}
         self._budget = _REPEAT_BUDGET
         self.left_out: list[str] = []
@@ -212,15 +217,24 @@ class _PageTables:
             self._noise[step] = noise
         return noise
 
-    @staticmethod
-    def _is_chrome(node: Any) -> bool:
-        if node.tag in {"nav", "footer", "template", "noscript"} or node.get("role") == "navigation":
+    def _is_chrome(self, node: Any) -> bool:
+        if node.tag in {"nav", "template", "noscript"} or node.get("role") == "navigation":
             return True
-        if node.tag == "header":  # a header inside the article may hold a fact sheet; the site banner may not
-            return next(node.iterancestors("article", "main"), None) is None
+        if node.tag in {"header", "footer"}:  # those of the article may hold data; those of the site may not
+            return not self._in_article(node)
         if "hidden" in node.attrib or "display:none" in (node.get("style") or "").replace(" ", "").lower():
             return True
-        return bool(_CONSENT_NAME.search(f"{node.get('class') or ''} {node.get('id') or ''}"))
+        # Themes copy tags and settings into class names ("tag-rgpd", "cookies-not-set"): only a block
+        # apart from the article can be a consent banner.
+        return (
+            bool(_CONSENT_NAME.search(f"{node.get('class') or ''} {node.get('id') or ''}"))
+            and node not in self._holds_content
+            and not self._in_article(node)
+        )
+
+    @staticmethod
+    def _in_article(node: Any) -> bool:
+        return next(node.iterancestors("article", "main"), None) is not None
 
     def _is_noise(self, table: Any) -> bool:
         return self._in_noise(table) or bool(_NOISE_CLASS.search(f"{table.get('class') or ''} {table.get('id') or ''}"))
@@ -357,7 +371,8 @@ def _cell_text(cell: Any) -> str:
 
     def walk(node: Any) -> None:
         tag = node.tag if isinstance(node.tag, str) else ""
-        if tag and tag not in _SKIPPED_IN_CELLS and not _is_hidden(node.attrib):
+        shown = tag not in _SKIPPED_IN_CELLS or (tag == "button" and cell.tag == "th")  # sortable column
+        if tag and shown and not _is_hidden(node.attrib):
             if tag == "li" and node.getprevious() is not None:
                 parts.append("; ")
             elif tag in _BLOCKS:
@@ -393,10 +408,10 @@ _HEAD_TAGS = {"head", "title", "meta", "link", "script", "style", "base", "noscr
 _NOT_SHOWN = {"head", "title", "style", "template", "svg", "select", "datalist"}
 _NOT_CONTENT = _NOT_SHOWN | {"nav", "header", "footer", "aside", "button", "label", "a"}
 _NOT_CONTENT_NAME = re.compile(
-    r"cookie|consent|gdpr|rgpd|modal|dialog|popup|comment|repl(?:y|ies)|related|sidebar|menu|breadcrumb|banner|disclaimer",
+    r"modal|dialog|popup|comment|repl(?:y|ies)|related|sidebar|menu|breadcrumb|banner|disclaimer",
     re.I,
 )
-_OTHER_ITEM_NAME = re.compile(r"comment|repl(?:y|ies)|related|sidebar|(?:^|[\s_-])(?:teaser|card)s?(?:$|[\s_-])", re.I)
+_OTHER_ITEM_NAME = re.compile(r"comment|repl(?:y|ies)|related|sidebar|wp-block-(?:post-template|latest-posts)|(?:^|[\s_-])(?:teaser|card)s?(?:$|[\s_-])", re.I)
 _PUBLISHED_CLASS = re.compile(r"(?:^|\s)published(?:$|\s)", re.I)
 _ENTRY_DATE_CLASS = re.compile(r"(?:^|\s)entry-date(?:$|\s)(?!.*\bupdated\b)", re.I)
 _PUBLISHED_BEFORE = re.compile(r"(?:publiée? le|mis en ligne le|posted on|published(?: on)?)\s*:?$", re.I)
@@ -419,6 +434,7 @@ class PageScan(HTMLParser):
         self.published: list[str] = []
         self._stack: list[tuple[str, bool, bool, bool]] = []  # tag, aside, other item, date block
         self._open: Counter[str] = Counter()
+        self._banner: int | None = None  # depth of the block taken for a consent banner
         self._before = ""  # end of the text just read
         self._script_type = ""
 
@@ -435,7 +451,13 @@ class PageScan(HTMLParser):
         elif tag == "meta" and values.get("property", "").lower() == "article:published_time":
             self.declared_date = self.declared_date or values.get("content", "")
         name = f"{values.get('class', '')} {values.get('id', '')}"
-        if tag not in {"html", "body", "main", "article"}:
+        if tag in {"h1", "main", "article"}:
+            self._banner = None  # it wraps the article: not a banner
+        elif self._banner is None and not self._open["main"] and not self._open["article"] and tag not in _VOID | {"html", "body"}:
+            self._banner = len(self._stack) if _CONSENT_NAME.search(name) else None
+        if tag == "main":  # whatever the wrapper is called
+            aside = _is_hidden(values)
+        elif tag not in {"html", "body", "article"}:
             closed_dialog = tag == "dialog" and "open" not in values
             aside = aside or tag in _NOT_CONTENT or closed_dialog or _is_hidden(values) or bool(_NOT_CONTENT_NAME.search(name))
             other = other or tag in {"nav", "footer", "aside"} or bool(_OTHER_ITEM_NAME.search(name))
@@ -462,12 +484,14 @@ class PageScan(HTMLParser):
         while self._stack:
             name = self._stack.pop()[0]
             self._open[name] -= 1
+            if self._banner is not None and len(self._stack) <= self._banner:
+                self._banner = None
             if name == tag:
                 return
 
     def handle_data(self, data: str) -> None:
         if self._open["script"]:
-            if self._script_type == "application/ld+json":
+            if self._script_type.startswith("application/ld+json"):
                 self.json_ld.append(data)
             return
         text = " ".join(data.split())
@@ -481,7 +505,7 @@ class PageScan(HTMLParser):
         if any(self._open[tag] for tag in _NOT_SHOWN):
             return
         self._before = text[-40:]
-        if self._stack and self._stack[-1][1]:
+        if self._banner is not None or (self._stack and self._stack[-1][1]):
             return
         self.visible += len(text)
         if self._open["td"] or self._open["th"]:
@@ -499,16 +523,20 @@ def scan_page(markup: str) -> PageScan:
 
 
 def text_size(page: PageScan, text: str, title: str | None = None) -> int:
-    """Characters read, without the page title alone and the notices for browsers without scripts."""
+    """Characters read, without the page title and the notices for browsers without scripts."""
     plain = " ".join(re.sub(r"\|[\s|-]*", " ", text).split())
-    if len(plain) < 2000:
-        for notice in page.noscript[:20]:
-            if len(notice) >= 20:
-                plain = plain.replace(notice, " ")
-        plain = " ".join(plain.split())
-        if plain.lower() in {" ".join(name.split()).lower() for name in (page.title, title or "")}:
-            return 0
-    return len(plain)
+    if len(plain) >= 2000:
+        return len(plain)
+    for notice in page.noscript[:20]:
+        if len(notice) >= 20:
+            plain = plain.replace(notice, " ")
+    plain = " ".join(plain.split())
+    names = {" ".join(name.split()).lower() for name in (page.title, title or "")} - {""}
+    while True:  # the title often comes first, then again as the heading
+        name = next((name for name in names if re.match(re.escape(name) + r"(?!\w)", plain, re.I)), None)
+        if name is None:
+            return len(plain)
+        plain = plain[len(name) :].lstrip(" .:|–—-")
 
 
 def almost_nothing_read(page: PageScan, size: int, *, browser: bool = False) -> str:
