@@ -16,10 +16,8 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import parse_qsl, urljoin, urlsplit
-
-JS_REASON = "page content is built by JavaScript"
 
 _NEEDS_PREPARE = re.compile(r"<(?:table|time|dl)\b", re.I)
 _MARKER = "zqkepttable{:06d}zq"
@@ -30,7 +28,7 @@ _BLOCKS = {
     "tr", "ul",
 }
 _SKIPPED_IN_CELLS = {"script", "style", "noscript", "template", "button", "select", "textarea", "svg"}
-_NOISE_CLASS = re.compile(r"(?:^|[\s_-])(?:navbox|navigation|calendar|datepicker|breadcrumbs?)(?:$|[\s_-])", re.I)
+_NOISE_CLASS = re.compile(r"(?:^|[\s_-])(?:nav|navbox|navigation|calendar|datepicker|breadcrumbs?)(?:$|[\s_-])", re.I)
 _CONSENT_NAME = re.compile(r"cookie|consent|gdpr|rgpd|onetrust|didomi|tarteaucitron", re.I)
 _MAX_SPAN = 200
 _MAX_HEADER_ROWS = 5
@@ -38,6 +36,7 @@ _MAX_NESTING = 5
 _REPEAT_BUDGET = 1_000_000  # characters added to one page for merged cells
 _LAYOUT_CELL_CHARS = 1500
 _PROSE_CELL_CHARS = 300
+_MAX_LINK_BAR_ROWS = 3  # "previous / next" bars are often tables
 
 
 @dataclass(slots=True)
@@ -46,6 +45,7 @@ class PreparedMarkup:
     marked: str = ""
     tables: list[str] = field(default_factory=list)
     tables_read: bool = True
+    left_out: list[str] = field(default_factory=list)  # text of visible tables that were not rendered
 
 
 # --- tables and dates -------------------------------------------------------
@@ -76,7 +76,7 @@ def prepare_markup(markup: str) -> PreparedMarkup:
             node.getparent().replace(node, marker)
             tables.append(rendered)
         marked = lxml_html.tostring(root, encoding="unicode") if tables else ""
-        return PreparedMarkup(dated, marked, tables)
+        return PreparedMarkup(dated, marked, tables, left_out=page.left_out)
     except Exception:
         return PreparedMarkup(markup, tables_read=False)
 
@@ -108,6 +108,21 @@ def _words(text: str) -> Counter[str]:
     return Counter(re.findall(r"\w+", text))
 
 
+def mostly_missing(text: str, pieces: Iterable[str]) -> int:
+    """Count the pieces whose neighbouring words are mostly absent from the text."""
+    known = _word_pairs(text)
+    count = 0
+    for piece in pieces:
+        pairs = _word_pairs(piece)
+        count += bool(pairs) and 2 * len(pairs - known) > len(pairs)
+    return count
+
+
+def _word_pairs(text: str) -> set[tuple[str, str]]:
+    words = re.findall(r"\w+", text)
+    return set(zip(words, words[1:]))
+
+
 def without_table_rows(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.startswith("|")).strip()
 
@@ -132,11 +147,19 @@ class _PageTables:
         self._noise: dict[Any, bool] = {}
         self._layout: dict[Any, bool] = {}
         self._budget = _REPEAT_BUDGET
+        self.left_out: list[str] = []
 
     def render(self) -> list[tuple[Any, str]]:
         found = []
         for table in self.tables:
-            if self._inside_data_table(table) or self._is_layout(table) or self._is_noise(table):
+            if self._inside_data_table(table) or self._is_noise(table):
+                continue
+            if self._is_layout(table):
+                self.left_out.append(_own_text(table, links=False))
+                continue
+            if self._is_link_list(table):
+                if len(_own_rows(table)) > _MAX_LINK_BAR_ROWS:
+                    self.left_out.append(_own_text(table, links=True))
                 continue
             rendered = self._render(table)
             if rendered:
@@ -161,11 +184,20 @@ class _PageTables:
     def _is_layout(self, table: Any) -> bool:
         """A table that arranges the page rather than data; the extractor handles it as before."""
         if table not in self._layout:
-            cells = [cell for row in _own_rows(table) for cell in _cells(row)]
-            has_header = any(cell.tag == "th" for cell in cells) or table.find("caption") is not None
-            self._layout[table] = (table in self._holds_table and not has_header) or any(
-                _longer_than(cell, _LAYOUT_CELL_CHARS) for cell in cells
+            rows = [_cells(row) for row in _own_rows(table)]
+            has_header = (
+                any(cell.tag == "th" for row in rows for cell in row)
+                or table.find("caption") is not None
+                or table.find("thead") is not None
             )
+            nested = table in self._holds_table
+            if has_header and not nested and sum(len(row) > 1 for row in rows) > 2:
+                layout = False  # a real grid, however long its cells
+            else:
+                layout = (nested and not has_header) or any(
+                    _longer_than(cell, _LAYOUT_CELL_CHARS) for row in rows for cell in row
+                )
+            self._layout[table] = layout
         return self._layout[table]
 
     def _in_noise(self, node: Any) -> bool:
@@ -191,8 +223,10 @@ class _PageTables:
         return bool(_CONSENT_NAME.search(f"{node.get('class') or ''} {node.get('id') or ''}"))
 
     def _is_noise(self, table: Any) -> bool:
-        if self._in_noise(table) or _NOISE_CLASS.search(f"{table.get('class') or ''} {table.get('id') or ''}"):
-            return True
+        return self._in_noise(table) or bool(_NOISE_CLASS.search(f"{table.get('class') or ''} {table.get('id') or ''}"))
+
+    @staticmethod
+    def _is_link_list(table: Any) -> bool:
         if next(table.iter("th"), None) is not None:
             return False
         total = len("".join("".join(table.itertext()).split()))
@@ -269,14 +303,31 @@ def _markdown_grid(title: str, header: list[list[str]], body: list[list[str]], w
 
 
 def _render_definition_list(sheet: Any) -> str:
-    rows: list[list[str]] = []
+    rows: list[tuple[str, list[str]]] = []
     items = [child for node in sheet for child in (node if node.tag == "div" else [node])]
     for item in items:
         if item.tag == "dt":
-            rows.append([_cell_text(item), ""])
+            rows.append((_cell_text(item), []))
         elif item.tag == "dd" and rows:
-            rows[-1][1] = "; ".join(value for value in (rows[-1][1], _cell_text(item)) if value)
-    return _markdown_grid("", [], rows, 2) if any(value for _, value in rows) else ""
+            rows[-1][1].append(_cell_text(item))
+    grid = [[name, "; ".join(value for value in values if value)] for name, values in rows]
+    return _markdown_grid("", [], grid, 2) if any(value for _, value in grid) else ""
+
+
+def _own_text(table: Any, *, links: bool) -> str:
+    """Text of a table without its nested tables, so that nesting is never read twice."""
+    skipped = _SKIPPED_IN_CELLS | {"table"} | (set() if links else {"a"})
+    parts: list[str] = []
+    todo: list[Any] = [table]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, str):
+            parts.append(node)
+        elif node is table or (isinstance(node.tag, str) and node.tag not in skipped and not _is_hidden(node.attrib)):
+            parts.append(node.text or "")
+            for child in reversed(node):
+                todo += [child.tail or "", child]
+    return " ".join(parts)
 
 
 def _own_rows(table: Any) -> list[Any]:
@@ -338,83 +389,79 @@ def _is_hidden(attrs: Any) -> bool:
 
 _SCAN_CHARS = 2_000_000
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
-_CODE = {"head", "script", "style", "noscript", "template", "svg"}
-_NOT_CONTENT = _CODE | {"nav", "header", "footer", "aside", "form", "a"}
+_HEAD_TAGS = {"head", "title", "meta", "link", "script", "style", "base", "noscript", "template"}
+_NOT_SHOWN = {"head", "title", "style", "template", "svg", "select", "datalist"}
+_NOT_CONTENT = _NOT_SHOWN | {"nav", "header", "footer", "aside", "button", "label", "a"}
 _NOT_CONTENT_NAME = re.compile(
     r"cookie|consent|gdpr|rgpd|modal|dialog|popup|comment|repl(?:y|ies)|related|sidebar|menu|breadcrumb|banner|disclaimer",
     re.I,
 )
-_OTHER_ITEM_NAME = re.compile(r"comment|repl(?:y|ies)|related|sidebar", re.I)
-_HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
-_APP_ROOT = {"root", "app", "__next", "__nuxt", "___gatsby", "app-root", "react-root", "main-app", "q-app"}
-_LOADING = re.compile(r"(?:chargement|loading|please wait|veuillez patienter|patientez)(?: en cours)?[\s.…]*", re.I)
-_NEEDS_JS = re.compile(
-    r"(?:enable|activate|requires?|without|need)\b[^.]{0,40}\bjavascript|javascript\b[^.]{0,40}\b(?:enabled|required|disabled)"
-    r"|(?:activer|activez|nécessite|sans)\b[^.]{0,40}\bjavascript|javascript\b[^.]{0,40}\b(?:activé|désactivé|requis)",
-    re.I,
-)
-_WRITES_HTML = re.compile(
-    r"(?:document\.write(?:ln)?\s?\(|innerHTML\s?\+?=|insertAdjacentHTML\s?\(|\.(?:append|html)\s?\()"
-    r"[^;<]{0,200}[\"'`]\s{0,9}<(?!/?script|/?iframe|/?img|/?link|/?style)[a-z]",
-    re.I,
-)
-# The closing quote is optional so that an unterminated string is consumed once, not retried.
-_JS_STRING = re.compile(r"\"(?:[^\"\\\n]|\\.)*\"?|'(?:[^'\\\n]|\\.)*'?")
+_OTHER_ITEM_NAME = re.compile(r"comment|repl(?:y|ies)|related|sidebar|(?:^|[\s_-])(?:teaser|card)s?(?:$|[\s_-])", re.I)
+_PUBLISHED_CLASS = re.compile(r"(?:^|\s)published(?:$|\s)", re.I)
+_ENTRY_DATE_CLASS = re.compile(r"(?:^|\s)entry-date(?:$|\s)(?!.*\bupdated\b)", re.I)
+_PUBLISHED_BEFORE = re.compile(r"(?:publiée? le|mis en ligne le|posted on|published(?: on)?)\s*:?$", re.I)
+_FEW_CHARS = 80
 
 
 class PageScan(HTMLParser):
-    """One pass over the page: what a reader would see, and how it is produced."""
+    """One pass over the page: what a reader would see, and what the page declares."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.visible = 0  # text outside links, menus, comments and other surroundings
-        self.main = 0  # any text outside headings, site chrome and consent banners
-        self.table_words: set[str] = set()
+        self.table_text: list[str] = []
         self.noscript: list[str] = []
-        self.inline_scripts: list[str] = []
+        self.title = ""
         self.json_ld: list[str] = []
-        self.scripts = 0
-        self.empty_app_root = False
+        self.has_script = False
         self.links: list[str] = []
         self.declared_date = ""
         self.published: list[str] = []
-        self._stack: list[tuple[str, bool, bool, bool, int | None]] = []
+        self._stack: list[tuple[str, bool, bool, bool]] = []  # tag, aside, other item, date block
         self._open: Counter[str] = Counter()
-        self._seen = 0
+        self._before = ""  # end of the text just read
         self._script_type = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {key: value or "" for key, value in attrs}
-        _, aside, chrome, other, _ = self._stack[-1] if self._stack else ("", False, False, False, None)
+        if self._open["head"] and tag not in _HEAD_TAGS and not self._open["noscript"]:
+            self.handle_endtag("head")  # </head> is optional in HTML
+        _, aside, other, date_block = self._stack[-1] if self._stack else ("", False, False, False)
         if tag == "script":
             self._script_type = values.get("type", "").lower()
-            self.scripts += "json" not in self._script_type
+            self.has_script = self.has_script or "json" not in self._script_type
         elif tag == "a" or (tag == "link" and "next" in values.get("rel", "").lower().split()):
             self.links.append(values.get("href", ""))
         elif tag == "meta" and values.get("property", "").lower() == "article:published_time":
             self.declared_date = self.declared_date or values.get("content", "")
         name = f"{values.get('class', '')} {values.get('id', '')}"
         if tag not in {"html", "body", "main", "article"}:
-            aside = aside or tag in _NOT_CONTENT or _is_hidden(values) or bool(_NOT_CONTENT_NAME.search(name))
-            chrome = chrome or tag in _CODE or tag in {"nav", "header", "footer"} or bool(_CONSENT_NAME.search(name))
+            closed_dialog = tag == "dialog" and "open" not in values
+            aside = aside or tag in _NOT_CONTENT or closed_dialog or _is_hidden(values) or bool(_NOT_CONTENT_NAME.search(name))
             other = other or tag in {"nav", "footer", "aside"} or bool(_OTHER_ITEM_NAME.search(name))
+            date_block = date_block or "wp-block-post-date" in name
         if tag == "time" and not other:
-            if "pubdate" in values or values.get("itemprop", "").lower() == "datepublished":
+            classes = values.get("class", "")
+            if (
+                date_block
+                or "pubdate" in values
+                or values.get("itemprop", "").lower() == "datepublished"
+                or _PUBLISHED_CLASS.search(classes)
+                or _ENTRY_DATE_CLASS.search(classes)
+                or _PUBLISHED_BEFORE.search(self._before)
+            ):
                 self.published.append(values.get("datetime", ""))
         if tag in _VOID:
             return
-        is_root = values.get("id", "").lower() in _APP_ROOT or tag == "app-root"
-        self._stack.append((tag, aside, chrome, other, self._seen if is_root else None))
+        self._stack.append((tag, aside, other, date_block))
         self._open[tag] += 1
 
     def handle_endtag(self, tag: str) -> None:
         if not self._open[tag]:
             return
         while self._stack:
-            name, _, _, _, root_start = self._stack.pop()
+            name = self._stack.pop()[0]
             self._open[name] -= 1
-            if root_start == self._seen:
-                self.empty_app_root = True
             if name == tag:
                 return
 
@@ -422,37 +469,23 @@ class PageScan(HTMLParser):
         if self._open["script"]:
             if self._script_type == "application/ld+json":
                 self.json_ld.append(data)
-            elif "json" not in self._script_type:
-                self.inline_scripts.append(data)
             return
         text = " ".join(data.split())
+        if not text:
+            return
         if self._open["noscript"]:
             self.noscript.append(text)
             return
-        if not text or self._open["style"] or self._open["head"] or self._open["template"] or _LOADING.fullmatch(text):
+        if self._open["title"] and not self._open["svg"]:
+            self.title = self.title or text
+        if any(self._open[tag] for tag in _NOT_SHOWN):
             return
-        self._seen += len(text)
-        _, aside, chrome, _, _ = self._stack[-1] if self._stack else ("", False, False, False, None)
-        if not aside:
-            self.visible += len(text)
-            if self._open["td"] or self._open["th"]:
-                self.table_words.update(re.findall(r"\w+", text))
-        in_heading = any(self._open[tag] for tag in _HEADINGS)
-        if not in_heading and (not chrome or (self._open["header"] and not self._open["a"] and len(text) >= 40)):
-            self.main += len(text)
-
-    @property
-    def needs_javascript(self) -> bool:
-        """The main area is empty and the page shows that scripts are meant to fill it."""
-        if self.main >= 10 or not self.scripts:
-            return False
-        notice = " ".join(self.noscript)[:2000]
-        if self.empty_app_root or (_NEEDS_JS.search(notice) and "comment" not in notice.lower()):
-            return True
-        if not any(_WRITES_HTML.search(script) for script in self.inline_scripts):
-            return False
-        strings = (value for script in self.inline_scripts for value in _JS_STRING.findall(script))
-        return sum(len(value) for value in strings if len(value) > 30 and value.count(" ") >= 4 and "<" not in value) > 200
+        self._before = text[-40:]
+        if self._stack and self._stack[-1][1]:
+            return
+        self.visible += len(text)
+        if self._open["td"] or self._open["th"]:
+            self.table_text.append(text)
 
 
 def scan_page(markup: str) -> PageScan:
@@ -465,14 +498,37 @@ def scan_page(markup: str) -> PageScan:
     return scan
 
 
-def missing_content(page: PageScan, text: str, *, tables_read: bool) -> list[str]:
-    """Describe what the page shows but the extracted text does not hold."""
-    size = len(" ".join(text.split()))
+def text_size(page: PageScan, text: str, title: str | None = None) -> int:
+    """Characters read, without the page title alone and the notices for browsers without scripts."""
+    plain = " ".join(re.sub(r"\|[\s|-]*", " ", text).split())
+    if len(plain) < 2000:
+        for notice in page.noscript[:20]:
+            if len(notice) >= 20:
+                plain = plain.replace(notice, " ")
+        plain = " ".join(plain.split())
+        if plain.lower() in {" ".join(name.split()).lower() for name in (page.title, title or "")}:
+            return 0
+    return len(plain)
+
+
+def almost_nothing_read(page: PageScan, size: int, *, browser: bool = False) -> str:
+    """Reason why the read is unusable as a whole, or an empty string."""
     if not size:
-        return ["no readable text found in the page"]
+        return "no readable text found in the page"
+    if size < _FEW_CHARS and page.visible >= 1500:
+        return f"almost nothing was read ({size} of {page.visible} visible characters)"
+    if size < _FEW_CHARS and page.has_script:
+        return f"almost nothing was read ({size} characters)" + ("" if browser else ": the page may need a browser")
+    return ""
+
+
+def missing_parts(page: PageScan, text: str, size: int, *, tables_read: bool, tables_left_out: int) -> list[str]:
+    """Parts the page shows but the extracted text does not hold."""
     missing: list[str] = []
-    if not tables_read and page.table_words - set(re.findall(r"\w+", text)):
-        missing.append("tables of the page were not extracted (install the 'article' extra)")
+    if not tables_read and mostly_missing(text, [" ".join(page.table_text)]):
+        missing.append("tables of the page were not extracted (the 'article' extra reads them)")
+    if tables_left_out:
+        missing.append(f"tables of the page were left out: {tables_left_out}")
     if page.visible >= 1500 and size < page.visible * 0.15:
         missing.append(f"only a small part of the visible text was extracted (~{size} of {page.visible} characters)")
     return missing

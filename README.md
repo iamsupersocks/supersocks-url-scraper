@@ -84,7 +84,7 @@ curl -s http://127.0.0.1:8768/summarize \
   - JSON-LD article objects
   - trafilatura/readability/BeautifulSoup when optional article extras are installed
   - readable `<p>` paragraphs or regex fallback without extras
-- Keeps web page tables, fact boxes included (`<table>`, or `<dl>` in a sidebar), as Markdown tables in `content` (`article` extra), and the dates written in the text.
+- Keeps web page tables, fact boxes included (`<table>`, or `<dl>` in an `<aside>`), as Markdown tables in `content` (`article` extra), and the dates written in the text.
 - PDF text extraction via optional pdf-inspector + PyMuPDF (local OSS only; no cloud OCR).
 - Office/document conversion to GitHub-Flavored Markdown via optional `firecrawl-anydoc` (`documents` extra).
 - Deterministic placeholder descriptions for images when no vision model is configured.
@@ -204,14 +204,19 @@ The basic scraper intentionally starts without a browser. With `browser_fallback
 - bot checks / CAPTCHA pages
 - social sites that hide content from simple HTTP clients
 
-When that happens, check the `status` and `warnings` fields. An article read is `partial` instead of `ok` when:
+When that happens, check the `status` and `warnings` fields. An article read is `partial` instead of `ok` when almost nothing could be read:
 
-- the page content is built by JavaScript and its main area is empty (the browser fallback is tried when enabled; archives are not);
-- no readable text was found;
-- less than 15% of the visible text of a page of 1,500 characters or more was extracted (`incomplete read: …`);
-- the page has tables and the `article` extra is not installed (`incomplete read: …`).
+- no readable text was found (the page title alone does not count);
+- fewer than 80 characters were read from a page that uses scripts, or that shows 1,500 characters or more.
 
-A `partial` result can still carry a usable `summary` and `content`. When a page is one numbered part of a longer list, `status` stays `ok` and a `more pages exist…` warning gives the next URL; the reader does not follow it.
+The text that was read stays in `summary` and `content`. The browser fallback is tried when you enabled it; archives are not. A complete page of fewer than 80 characters is also `partial` when it uses scripts, and an empty application that shows a longer footer or cookie banner is still `ok`.
+
+Other gaps keep `status: ok` and add an `incomplete read: …` warning:
+
+- less than 15% of the visible text of a page of 1,500 characters or more was extracted;
+- a table of the page is missing from the text, or the `article` extra that reads tables is not installed.
+
+When a page is one numbered part of a longer list, a `more pages exist…` warning gives the next URL; the reader does not follow it.
 
 ## Install
 
@@ -623,7 +628,7 @@ Response shape:
 }
 ```
 
-Optional social fields may also appear when routing matches: `platform`, `author`, `published_at`, `duration`, `transcript`, `transcript_source`. `published_at` is also returned for articles whose page declares one single publication date. Existing fields remain stable.
+Optional social fields may also appear when routing matches: `platform`, `author`, `published_at`, `duration`, `transcript`, `transcript_source`. `published_at` is also returned for articles whose page gives one publication day (metadata, JSON-LD, then `<time>`). Existing fields remain stable.
 ## Python usage
 
 ```python

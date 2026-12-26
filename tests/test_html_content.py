@@ -152,6 +152,43 @@ def test_article_set_in_a_two_column_table_reads_as_text(read) -> None:
     assert "comité local" in result["summary"]
 
 
+LONG = " ".join(f"Phrase {i} qui décrit une étape particulière du chantier." for i in range(40))
+
+
+@pytest.mark.usefixtures("article_extra")
+def test_table_with_headers_is_kept_even_with_a_very_long_cell(read) -> None:
+    rows = "".join(f"<tr><td>Aide {i}</td><td>{i}0 000 €</td><td>{LONG if i == 3 else 'Courte.'}</td></tr>" for i in range(1, 8))
+    content = read(page(f"<main><p>{P1}</p><p>{P2}</p><table><thead><tr><th>Aide</th><th>Montant</th><th>Description</th></tr></thead>{rows}</table></main>"))["content"]
+    assert all(f"| Aide {i} | {i}0 000 €" in content for i in range(1, 8))
+
+
+DELIBERATIONS = "".join(f"<tr><td><a href='/d{i}'>Délibération {i} du {i} mars 2026</a></td></tr>" for i in range(1, 20))
+FRAMED = f"<tr><td>Budget voté</td><td>45 200 euros hors taxes</td><td>{LONG}</td></tr>"
+
+
+@pytest.mark.usefixtures("article_extra")
+@pytest.mark.parametrize("rows", [DELIBERATIONS, FRAMED])
+def test_table_left_out_is_reported(read, monkeypatch: pytest.MonkeyPatch, rows: str) -> None:
+    monkeypatch.setattr(reader, "_extract_text", lambda markup, url: reader.ArticleContent("Titre", f"{P1}\n{P2} Le 3 mars 2026, 12 du 5.", "test"))
+    result = read(page(f"<main><p>{P1}</p><p>{P2}</p><table>{rows}</table></main>"))
+    assert result["status"] == "ok"
+    assert any("tables of the page were left out: 1" in warning for warning in result["warnings"])
+
+
+@pytest.mark.usefixtures("article_extra")
+@pytest.mark.parametrize(
+    "table",
+    [
+        "<table><tr><td><a href='/a'>Chapitre précédent du guide</a></td><td><a href='/b'>Chapitre suivant du guide</a></td></tr></table>",
+        "<nav><table><tr><td>Accueil du site de la commune</td></tr></table></nav>",
+        "<table hidden><tr><td>Une valeur que personne ne voit</td></tr></table>",
+    ],
+)
+def test_link_bars_and_hidden_tables_are_not_reported(read, table: str) -> None:
+    result = read(page(f"<main><p>{P1}</p><p>{P2}</p></main>{table}"))
+    assert not any("incomplete read" in warning for warning in result["warnings"])
+
+
 WIDE = "<tr>" + "<td colspan=200></td>" * 300 + "<td>x</td></tr>"
 HOSTILE_TABLES = {
     "colspan": "<table><tr><td colspan=999999999 rowspan=999999999>large</td><td>1</td></tr>" + "<tr><td>x</td><td>y</td></tr>" * 3000 + "</table>",
@@ -169,6 +206,21 @@ def test_hostile_tables_stay_bounded_in_size_and_time(name: str) -> None:
     started = time.monotonic()
     prepared = prepare_markup(page(f"<main><p>{P1}</p>{HOSTILE_TABLES[name]}</main>"))
     assert prepared.tables and sum(map(len, prepared.tables)) < 3_000_000
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.usefixtures("article_extra")
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<aside><dl><dt>a</dt>" + "<dd>b</dd>" * 100_000 + "</dl></aside>",
+        "<table><tr><td>" * 80 + "mot " * 250_000 + "</td></tr></table>" * 80,
+    ],
+)
+def test_time_follows_the_size_of_hostile_pages(body: str) -> None:
+    started = time.monotonic()
+    prepare_markup(page(body))
+    scan_page(page(body))
     assert time.monotonic() - started < 3
 
 
@@ -198,6 +250,11 @@ def test_date_only_in_attribute_is_kept(read) -> None:
         '<meta property="article:published_time" content="2026-11-10T16:29:28Z">',
         '<script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-11-10T16:29:28Z"}</script>',
         '<header><time datetime="2026-11-10T16:29:28Z" itemprop="datePublished">Publié le 10 novembre</time></header>',
+        '<div class="entry-meta"><time class="entry-date published" datetime="2026-11-10T16:29:28Z">10 novembre</time><time class="updated" datetime="2026-12-01">1er</time></div>',
+        '<div>Publié le <time datetime="2026-11-10T16:29:28Z">10 novembre 2026</time></div>',
+        '<div class="wp-block-post-date"><time datetime="2026-11-10T16:29:28Z">10 novembre 2026</time></div>',
+        '<script type="application/ld+json">[{"@type":"Article","datePublished":"2026-11-10"},{"@type":"NewsArticle","datePublished":"2026-11-10T16:29:28Z"}]</script>',
+        '<script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-11-10T16:29:28Z"}</script><div>À lire <time itemprop="datePublished" datetime="2019-05-05">2019</time></div>',
     ],
 )
 def test_declared_publication_date_is_returned(read, extra: str) -> None:
@@ -210,6 +267,8 @@ def test_declared_publication_date_is_returned(read, extra: str) -> None:
     "extra",
     [
         "<div class='comments'><time itemprop='datePublished' datetime='2019-01-01'>2019</time></div>",
+        "<div class='card'><a href='/b'>Autre billet</a> <time itemprop='datePublished' datetime='2019-05-05'>2019</time></div>",
+        "<p>Réunion publique le <time datetime='2026-03-03'>3 mars 2026</time>.</p>",
         "<time itemprop='datePublished' datetime='2026-01-01'>1</time><time itemprop='datePublished' datetime='2026-01-02'>2</time>",
         '<script type="application/ld+json">[{"@type":"BlogPosting","datePublished":"2026-01-01"},{"@type":"BlogPosting","datePublished":"2026-01-02"}]</script>',
     ],
@@ -224,38 +283,54 @@ def test_no_publication_date_means_no_field(read) -> None:
 
 # --- incomplete reads -------------------------------------------------------
 
-QUOTES = ", ".join(f'{{"text": "\\u201cUne citation qu\'on lit, assez longue pour compter comme une phrase numéro {i}.\\u201d"}}' for i in range(8))
-JS_WRITES = f"""<div class="container"><h1>Citations</h1><a href="/login">Connexion</a></div>
-<script src="/jquery.js"></script><script>var data = [{QUOTES}];
-for (var i in data) {{ document.write("<div class='quote'><span>" + data[i]['text'] + "</span></div>"); }}</script>"""
-JS_APP = """<header><a href="/">Catalogue</a></header><div id="root"></div><script src="/static/app.js"></script>"""
-JS_NOSCRIPT = """<h1>Catalogue</h1><noscript>You need to enable JavaScript to run this app.</noscript><main></main><script src="/a.js"></script>"""
+# "partial" is for reads that hold almost nothing; other gaps are warnings on an "ok" read.
+APP = "<script src='/static/app.js'></script>"
+NOSCRIPT = "We're sorry but this app doesn't work properly without JavaScript enabled. Please enable it to continue."
+ALMOST_EMPTY = {
+    "app root": f"<header><a href='/'>Catalogue</a></header><div id='root'></div>{APP}",
+    "loading": f"<div id='root'><p>Chargement de l'application, merci de patienter…</p></div>{APP}",
+    "loading in English": f"<app-root><div>Loading your workspace...</div></app-root>{APP}",
+    "footer": f"<div id='app'></div><div class='footer'>© 2026 Ville d'Exemple - Tous droits réservés</div>{APP}",
+    "noscript": f"<noscript><strong>{NOSCRIPT}</strong></noscript><div id='app'></div>{APP}",
+    "written by script": "<h1>Citations</h1><a href='/login'>Connexion</a><script>document.write('<p>' + data[0] + '</p>')</script>",
+}
 
 
-JS_LOADING = """<div id="root"><div class="spinner">Chargement en cours…</div></div><script src="/static/app.js"></script>"""
-JS_COOKIES = """<div id="cookie-banner"><p>Nous utilisons des traceurs pour mesurer la fréquentation du site et pour vous proposer des contenus adaptés
-à vos centres d'intérêt. Vous pouvez changer d'avis à tout moment depuis le bas de chaque page du site, sans aucune conséquence.</p></div>
-<div id="app"></div><script src="/static/app.js"></script>"""
-JS_FOOTER = """<div id="root"></div><script src="/static/app.js"></script><footer><p>Société anonyme au capital de 100 000 euros, dont le siège est
-situé au 1 rue de la Paix. Directeur de la publication : la direction. Hébergement assuré en France par un prestataire certifié depuis 2019.</p></footer>"""
-
-
-@pytest.mark.parametrize("body", [JS_WRITES, JS_APP, JS_NOSCRIPT, JS_LOADING, JS_COOKIES, JS_FOOTER])
-def test_page_built_by_javascript_is_partial(read, body: str) -> None:
-    result = read(page(body))
+@pytest.mark.parametrize("name", ALMOST_EMPTY)
+def test_page_read_almost_empty_is_partial(read, name: str) -> None:
+    result = read(page(ALMOST_EMPTY[name], head="<title>Portail</title>"))
     assert result["status"] == "partial"
-    assert any("JavaScript" in warning for warning in result["warnings"])
+    reasons = ("almost nothing was read", "no readable text", "title-only stub")
+    assert any(reason in warning for warning in result["warnings"] for reason in reasons)
 
 
-def test_javascript_page_uses_the_browser_but_not_archives(read, monkeypatch: pytest.MonkeyPatch) -> None:
-    rendered = page(f'<div id="root"><h1>Catalogue</h1><p>{P1}</p><p>{P2}</p></div><script src="/static/app.js"></script>')
+def test_long_title_alone_is_not_a_read(read) -> None:
+    title = "Portail des démarches en ligne de la communauté de communes, services aux habitants et aux entreprises"
+    assert read(page(f"<div id='root'></div>{APP}", head=f"<title>{title}</title>"))["status"] == "partial"
+
+
+def test_very_short_page_with_a_script_is_partial_but_keeps_its_text(read) -> None:
+    result = read(page(f"<h1>Avis</h1><p>Le bureau est fermé.</p>{APP}"))
+    assert result["status"] == "partial"
+    assert "Le bureau est fermé." in result["content"] and "Le bureau est fermé." in result["summary"]
+
+
+def test_almost_empty_page_uses_the_browser_but_not_archives(read, monkeypatch: pytest.MonkeyPatch) -> None:
     url = "https://site.example/aide"
-    browser = FetchedResource(url, url, 200, rendered.encode(), "text/html", {"x-fetch-method": "cloak"})
-    monkeypatch.setattr(reader, "fetch_with_browser", lambda *a, **k: browser)
+    empty = page(ALMOST_EMPTY["loading"])
+
+    def browser_returns(markup: str) -> None:
+        resource = FetchedResource(url, url, 200, markup.encode(), "text/html", {"x-fetch-method": "cloak"})
+        monkeypatch.setattr(reader, "fetch_with_browser", lambda *a, **k: resource)
+
     monkeypatch.setattr(reader, "fetch_from_archives", lambda *a, **k: pytest.fail("no archive request expected"))
-    result = read(page(JS_APP), browser_fallback=True, archive_fallback=True)
+    browser_returns(page(f'<div id="root"><h1>Catalogue</h1><p>{P1}</p><p>{P2}</p></div>{APP}'))
+    result = read(empty, browser_fallback=True, archive_fallback=True)
     assert (result["status"], result["fetch_method"]) == ("ok", "cloak")
-    assert read(page(JS_APP), archive_fallback=True)["status"] == "partial"
+    browser_returns(page(APP))
+    result = read(empty, browser_fallback=True, archive_fallback=True)
+    assert (result["status"], result["fetch_method"]) == ("partial", "http")
+    assert "patienter" in result["content"]
 
 
 def test_page_without_text_says_so(read) -> None:
@@ -264,19 +339,26 @@ def test_page_without_text_says_so(read) -> None:
     assert any("no readable text" in warning for warning in result["warnings"])
 
 
-def test_small_part_of_visible_text_is_partial(read, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_small_part_of_visible_text_is_reported(read, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reader, "_extract_text", lambda markup, url: reader.ArticleContent("Titre", P1, "test"))
     result = read(page("<main>" + f"<p>{P1}</p><p>{P2}</p>" * 20 + "</main>"))
-    assert result["status"] == "partial"
+    assert result["status"] == "ok"
     assert any("small part of the visible text" in warning for warning in result["warnings"])
     assert result["summary"] and result["content"] == P1
+
+
+def test_a_few_words_of_a_long_page_are_partial(read, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reader, "_extract_text", lambda markup, url: reader.ArticleContent("Titre", "Une seule ligne lue.", "test"))
+    result = read(page("<main>" + f"<p>{P1}</p><p>{P2}</p>" * 20 + "</main>"))
+    assert result["status"] == "partial"
+    assert any("almost nothing was read" in warning for warning in result["warnings"])
 
 
 def test_long_partial_read_is_reported_too(read, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(reader, "_extract_text", lambda markup, url: reader.ArticleContent("Titre", P1 * 35, "test"))
     result = read(page("<main>" + f"<p>{P1}</p><p>{P2}</p>" * 200 + "</main>"))
     assert len(result["content"]) > 3000
-    assert result["status"] == "partial"
+    assert any("small part of the visible text" in warning for warning in result["warnings"])
 
 
 def test_unread_tables_are_reported_without_the_article_extra(read, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,7 +373,7 @@ def test_unread_tables_are_reported_without_the_article_extra(read, monkeypatch:
 
     monkeypatch.setattr(builtins, "__import__", bare_import)
     result = read(page(f"<main><p>{P1}</p>{INCOME}<p>{P2}</p></main>"))
-    assert result["status"] == "partial"
+    assert result["status"] == "ok"
     assert any("tables of the page were not extracted" in warning for warning in result["warnings"])
     assert read(page(f"<main><p>{P1}</p><p>{P2}</p></main>"))["status"] == "ok"
 
@@ -304,12 +386,12 @@ ANALYTICS = """<script async src="https://stats.example/tag.js"></script>
     "body",
     [
         "<h1>Domaine d'exemple</h1><p>Ce domaine sert d'exemple dans les documents.</p>",
-        f"<h1>Horaires</h1><p>Ouvert du lundi au vendredi, de 9 h à 17 h.</p>{ANALYTICS}",
-        "<h1>Avis</h1><p>Le bureau est fermé.</p><noscript>Please enable JavaScript to view the comments.</noscript><script src='/c.js'></script>",
-        "<h1>Avis</h1><p>Le bureau de la mairie est fermé jusqu'au lundi 4 janvier inclus.</p><noscript>JavaScript is required for the map.</noscript><script src='/c.js'></script>",
-        "<h1>Fermeture</h1><p>La piscine municipale est fermée jusqu'au lundi 4 janvier 2027 inclus.</p><div id='root'></div><script src='/chat.js'></script>",
-        "<h1>Horaires</h1><p>Ouvert de 9 h à 17 h</p><div id='app'></div><script src='/chat.js'></script><noscript>JavaScript is required.</noscript>",
-        "<h1>Liens</h1><ul><li><a href='/a'>Guide des aides</a></li><li><a href='/b'>Annuaire</a></li></ul><div id='app'></div><script src='/chat.js'></script>",
+        f"<h1>Horaires</h1><p>Ouvert du lundi au vendredi, de 9 h à 17 h, et le samedi matin de 9 h à midi, sauf en août.</p>{ANALYTICS}",
+        f"<h1>Avis</h1><p>{P1}</p><noscript>JavaScript is required for the map.</noscript><script src='/c.js'></script>",
+        f"<h1>Fermeture</h1><p>{P1}</p><div id='root'></div><script src='/chat.js'></script>",
+        f"<h1>Horaires</h1><p>{P1}</p><select>" + "<option>Un pays de la liste</option>" * 200 + "</select><script src='/chat.js'></script>",
+        f"<main><p>{P1}</p></main><dialog>" + f"<p>{P2}</p>" * 30 + "</dialog>",
+        "<h1>Liens</h1><ul><li><a href='/a'>Guide des aides</a></li><li><a href='/b'>Annuaire</a></li></ul>",
         "<nav>" + "<a href='/x'>Une rubrique du site</a> " * 200 + f"</nav><main><p>{P1}</p></main><footer>" + "Mentions légales et adresse. " * 100 + "</footer>",
         f"<main><p>{P1}</p></main><section class='comments'>" + "<p>Un commentaire de lecteur sur cet article.</p>" * 60 + "</section>",
     ],
@@ -318,6 +400,14 @@ def test_short_but_complete_page_stays_ok(read, body: str) -> None:
     result = read(page(body))
     assert result["status"] == "ok", result["warnings"]
     assert not any("incomplete read" in warning for warning in result["warnings"])
+
+
+def test_page_without_closing_head_is_read_like_any_other(read) -> None:
+    body = f"<main>{f'<p>{P1}</p><p>{P2}</p>' * 10}</main><div id=app></div><script src=/b.js></script>"
+    result = read(f"<!doctype html><html><head><title>Aide</title><body>{body}")
+    assert result["status"] == "ok" and "Le programme aide" in result["summary"]
+    assert not any("incomplete read" in warning for warning in result["warnings"])
+    assert scan_page(f"<head><title>Aide</title><p>{P1}</p>").visible == len(P1)
 
 
 # --- following pages --------------------------------------------------------

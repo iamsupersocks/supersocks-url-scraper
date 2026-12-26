@@ -27,14 +27,16 @@ from .documents import (
 )
 from .documents.detect import is_html_magic, is_image_magic
 from .html_content import (
-    JS_REASON,
     PageScan,
+    almost_nothing_read,
     merge_tables,
-    missing_content,
+    missing_parts,
+    mostly_missing,
     next_page_url,
     prepare_markup,
     scan_page,
     text_for_summary,
+    text_size,
     without_table_rows,
 )
 from .ssrf import BLOCKED_URL_WARNING, safe_opener_handlers, url_is_blocked
@@ -82,6 +84,7 @@ class ArticleContent:
     text: str
     method: str
     tables_read: bool = True
+    tables_left_out: int = 0
     page: PageScan | None = None
 
 
@@ -190,23 +193,21 @@ def extract_jsonld(markup: str, length: int) -> tuple[str, str]:
 
 def extract_published_at(page: PageScan) -> str:
     """Publication date declared for the page itself; empty when several articles are listed."""
-    if page.declared_date:
-        dates = [page.declared_date]
-    elif page.published:
-        dates = page.published
-    else:
-        dates = [
-            item["datePublished"]
-            for raw in page.json_ld
-            for item in iter_jsonld(f'<script type="application/ld+json">{raw}</script>')
-            if isinstance(item.get("datePublished"), str)
-            and any(
-                str(kind).lower() in ARTICLE_TYPES
-                for kind in (item["@type"] if isinstance(item.get("@type"), list) else [item.get("@type")])
-            )
-        ]
-    declared = {clean_text(date, 80) for date in dates if date.strip()}
-    return declared.pop() if len(declared) == 1 else ""
+    in_jsonld = [
+        item["datePublished"]
+        for raw in page.json_ld
+        for item in iter_jsonld(f'<script type="application/ld+json">{raw}</script>')
+        if isinstance(item.get("datePublished"), str)
+        and any(
+            str(kind).lower() in ARTICLE_TYPES
+            for kind in (item["@type"] if isinstance(item.get("@type"), list) else [item.get("@type")])
+        )
+    ]
+    for dates in ([page.declared_date], in_jsonld, page.published):
+        declared = {clean_text(date, 80) for date in dates if date.strip()}
+        if declared:  # the same day can be written with and without the time
+            return max(sorted(declared), key=len) if len({date[:10] for date in declared}) == 1 else ""
+    return ""
 
 
 def extract_title(markup: str) -> str:
@@ -568,22 +569,26 @@ def extract_article(markup: str, url: str) -> ArticleContent:
         text = merge_tables(text, _extract_text(prepared.marked, url).text, prepared.tables)
     title = better_title_from_markup(markup, article.title) or article.title or extract_title(markup) or None
     return ArticleContent(
-        title=title, text=text, method=article.method, tables_read=prepared.tables_read, page=scan_page(markup)
+        title=title,
+        text=text,
+        method=article.method,
+        tables_read=prepared.tables_read,
+        tables_left_out=mostly_missing(text, prepared.left_out) if prepared.left_out else 0,
+        page=scan_page(markup),
     )
 
 
-def article_unusable_reason(article: ArticleContent, resource: FetchedResource) -> str | None:
+def article_unusable_reason(article: ArticleContent) -> str | None:
     """Judge the prose first: tables must neither trigger nor hide a wall page."""
     prose = without_table_rows(article.text) or article.text
     reason = article_boilerplate_reason(article.title, prose)
     if reason in {"short error page", "domain/title-only stub"}:
         reason = article_boilerplate_reason(article.title, article.text)
-    if reason:
-        return reason
-    # A browser already ran the scripts, so what it returned is the page.
-    if article.page and article.page.needs_javascript and _fetch_method(resource) not in {"cloak", "cloak-profile", "browser"}:
-        return JS_REASON
-    return None
+    return reason
+
+
+def article_size(article: ArticleContent) -> int:
+    return text_size(article.page or PageScan(), article.text, article.title)
 
 
 def extract_pdf(data: bytes) -> PdfContent:
@@ -1118,14 +1123,13 @@ def read_url(
             first_line = next((line.strip(" -") for line in article.text.splitlines() if line.strip(" -")), "")
             if first_line.lower().startswith("article "):
                 article = replace(article, title=_trim(first_line, 180))
-        reason = article_unusable_reason(article, resource)
+        reason = article_unusable_reason(article)
 
         # Second-stage fallback: many publishers return HTTP 200
         # with only a subscriber teaser/cookie wall. Treat that as a failed
         # extraction and reroute through browser, then archive/cache.
         if reason and fetch_method not in {"cloak", "cloak-profile", "browser", "archive"}:
-            routes = "browser" if reason == JS_REASON else "browser/archive"
-            warnings.append(f"{fetch_method} article looked unusable ({reason}); trying {routes} fallback")
+            warnings.append(f"{fetch_method} article looked unusable ({reason}); trying browser/archive fallback")
             browser_resource = _try_browser_resource(
                 url,
                 timeout=timeout,
@@ -1138,7 +1142,7 @@ def read_url(
             )
             if browser_resource is not None:
                 browser_article = extract_article(browser_resource.text, browser_resource.final_url)
-                browser_reason = article_unusable_reason(browser_article, browser_resource)
+                browser_reason = article_unusable_reason(browser_article)
                 if not browser_reason:
                     resource = browser_resource
                     article = browser_article
@@ -1146,12 +1150,11 @@ def read_url(
                     fetch_method = _fetch_method(resource)
                 else:
                     warnings.append(f"browser content looked unusable ({browser_reason}); trying archive fallback")
-            # A snapshot of a script-built page is as empty as the page itself.
-            if reason and reason != JS_REASON:
+            if reason:
                 archive_resource = _try_archive_resource(url, timeout=timeout, max_bytes=max_bytes, archive_fallback=archive_fallback, warnings=warnings)
                 if archive_resource is not None:
                     archive_article = extract_article(archive_resource.text, archive_resource.final_url)
-                    archive_reason = article_unusable_reason(archive_article, archive_resource)
+                    archive_reason = article_unusable_reason(archive_article)
                     if not archive_reason:
                         resource = archive_resource
                         article = archive_article
@@ -1164,7 +1167,7 @@ def read_url(
             archive_resource = _try_archive_resource(url, timeout=timeout, max_bytes=max_bytes, archive_fallback=archive_fallback, warnings=warnings)
             if archive_resource is not None:
                 archive_article = extract_article(archive_resource.text, archive_resource.final_url)
-                archive_reason = article_unusable_reason(archive_article, archive_resource)
+                archive_reason = article_unusable_reason(archive_article)
                 if not archive_reason:
                     resource = archive_resource
                     article = archive_article
@@ -1179,6 +1182,29 @@ def read_url(
             if social_platform:
                 payload["platform"] = social_platform
             return payload
+
+        page = article.page or scan_page(resource.text)
+        rendered = fetch_method in {"cloak", "cloak-profile", "browser"}
+        nothing = almost_nothing_read(page, article_size(article), browser=rendered)
+        if nothing and browser_fallback and not rendered and fetch_method != "archive":
+            browser_resource = _try_browser_resource(
+                url,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                browser_fallback=browser_fallback,
+                browser_profile_dir=browser_profile_dir,
+                browser_post_load_wait_ms=browser_post_load_wait_ms,
+                browser_max_concurrency=max(1, int(browser_max_concurrency or 1)),
+                warnings=warnings,
+                allow_browser=allow_browser,
+            )
+            if browser_resource is not None:
+                browser_article = extract_article(browser_resource.text, browser_resource.final_url)
+                if not article_unusable_reason(browser_article) and article_size(browser_article) > article_size(article):
+                    resource, article = browser_resource, browser_article
+                    fetch_method = _fetch_method(resource)
+                    page = article.page or scan_page(resource.text)
+                nothing = almost_nothing_read(page, article_size(article), browser=True)
         summary = summarize_content(
             article.text,
             max_chars,
@@ -1196,14 +1222,19 @@ def read_url(
             warnings.append(f"local extractive summary (method={article.method})")
         elif any(w.startswith("external summary provider failed;") for w in warnings):
             warnings.append(f"local extractive summary (method={article.method})")
-        page = article.page or scan_page(resource.text)
-        missing = missing_content(page, article.text, tables_read=article.tables_read)
+        missing = [nothing] if nothing else missing_parts(
+            page,
+            article.text,
+            article_size(article),
+            tables_read=article.tables_read,
+            tables_left_out=article.tables_left_out,
+        )
         warnings.extend(f"incomplete read: {item}" for item in missing)
         next_page = next_page_url(page.links, resource.final_url)
         if next_page:
             warnings.append(f"more pages exist, only this one was read (next: {next_page})")
         _record_final_strategy(strategy_cache_path, url, resource)
-        payload = {"url": resource.final_url, "content_type": "article", "title": article.title or extract_title(resource.text) or None, "summary": summary, "length": max_chars, "fetch_method": fetch_method, "status": "ok" if summary and not missing else "partial", "warnings": warnings, "image_url": extract_image_url(resource.text) or None}
+        payload = {"url": resource.final_url, "content_type": "article", "title": article.title or extract_title(resource.text) or None, "summary": summary, "length": max_chars, "fetch_method": fetch_method, "status": "ok" if summary and not nothing else "partial", "warnings": warnings, "image_url": extract_image_url(resource.text) or None}
         published_at = extract_published_at(page)
         if published_at:
             payload["published_at"] = published_at
