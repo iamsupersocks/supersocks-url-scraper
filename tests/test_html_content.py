@@ -217,6 +217,9 @@ def test_table_is_kept_when_only_a_class_name_looks_like_a_banner(read, wrap: st
     "wrap",
     [
         "<main><article><h1>Extension</h1><section id='cookie-banner'><h2>Cookie banner</h2>{}</section></article></main>",
+        "<div role='main'><section id='cookie-banner'><h2>Cookie banner</h2>{}</section></div>",
+        "<main><h1>Titre</h1></main><div class='modal-body'>{}</div>",
+        "<main><h1>Titre</h1></main><div class='tag-rgpd has-banner'>{}</div>",
         "<div role='main'><section id='cookies-bar'><h1>Cookies bar</h1>{}</section></div>",
         "<main><section id='onetrust-consent-sdk'><h2>OneTrust consent SDK</h2>{}</section></main>",
         "<div id='app' class='cookie-banner-visible'><main>{}</main></div>",
@@ -247,6 +250,12 @@ def test_blocks_of_consent_tools_are_always_ignored(read, name: str) -> None:
     result = read(page(f"<h1>Aide</h1><p>{P1}</p><p>{P2}</p><div id='{name}'>{TRACKERS}</div>"))
     assert "13 mois" not in result["content"]
     assert not any("incomplete read" in warning for warning in result["warnings"])
+
+
+def test_a_consent_tool_only_hides_its_own_block() -> None:
+    table = "<table><tr><td>Effectif</td></tr></table>"
+    assert scan_page(f"<div id='didomi-host'><p>Vos choix</p></div>{table}").table_text == ["Effectif"]
+    assert scan_page(f"<section id='didomi-host'>{table}</section>").table_text == ["Effectif"]
 
 
 def test_only_a_block_apart_from_the_article_is_a_banner() -> None:

@@ -209,12 +209,12 @@ When that happens, check the `status` and `warnings` fields. An article read is 
 - no readable text was found;
 - fewer than 80 characters, page title aside, were read from a page that uses scripts, or that shows 1,500 characters or more.
 
-The text that was read stays in `summary` and `content`. The browser fallback is tried when you enabled it; archives are not. A complete page of fewer than 80 characters is also `partial` when it uses scripts, and an empty application that shows a longer footer or cookie banner is still `ok`.
+The text that was read stays in `summary` and `content`. The browser fallback is tried when you enabled it; archives are not. A complete page of fewer than 80 characters is also `partial` when it uses scripts, and an empty application that shows a longer footer or cookie banner is still `ok`; so is an error page whose cookie banner holds a table.
 
 Other gaps keep `status: ok` and add an `incomplete read: …` warning:
 
 - less than 15% of the visible text of a page of 1,500 characters or more was extracted;
-- a table of the page (menus, consent banners and hidden blocks aside) is missing from the text, or the `article` extra that reads tables is not installed.
+- a table of the page (menus, hidden blocks and recognised consent banners aside) is missing from the text, or the `article` extra that reads tables is not installed.
 
 When a page is one numbered part of a longer list, a `more pages exist…` warning gives the next URL; the reader does not follow it.
 
