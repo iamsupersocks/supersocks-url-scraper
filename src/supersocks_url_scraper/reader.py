@@ -5,7 +5,7 @@ import json
 import re
 import socket
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -26,6 +26,19 @@ from .documents import (
     provenance_fields,
 )
 from .documents.detect import is_html_magic, is_image_magic
+from .html_content import (
+    PageScan,
+    almost_nothing_read,
+    merge_tables,
+    missing_parts,
+    mostly_missing,
+    next_page_url,
+    prepare_markup,
+    scan_page,
+    text_for_summary,
+    text_size,
+    without_table_rows,
+)
 from .ssrf import BLOCKED_URL_WARNING, safe_opener_handlers, url_is_blocked
 
 DEFAULT_TIMEOUT = 20
@@ -70,6 +83,9 @@ class ArticleContent:
     title: str | None
     text: str
     method: str
+    tables_read: bool = True
+    tables_left_out: int = 0
+    page: PageScan | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +146,9 @@ def meta_content(markup: str, *, name: str | None = None, prop: str | None = Non
     return ""
 
 
+ARTICLE_TYPES = {"newsarticle", "article", "blogposting", "report", "techarticle"}
+
+
 def iter_jsonld(markup: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     raw_scripts = re.findall(
@@ -156,11 +175,10 @@ def iter_jsonld(markup: str) -> list[dict[str, Any]]:
 
 
 def extract_jsonld(markup: str, length: int) -> tuple[str, str]:
-    article_types = {"newsarticle", "article", "blogposting", "report", "techarticle"}
     for item in iter_jsonld(markup):
         raw_type = item.get("@type")
         types = raw_type if isinstance(raw_type, list) else [raw_type]
-        if not any(str(t).lower() in article_types for t in types):
+        if not any(str(t).lower() in ARTICLE_TYPES for t in types):
             continue
         parts = [item.get("description")]
         body = item.get("articleBody")
@@ -171,6 +189,25 @@ def extract_jsonld(markup: str, length: int) -> tuple[str, str]:
         if len(text) >= 80 or date:
             return text, date
     return "", ""
+
+
+def extract_published_at(page: PageScan) -> str:
+    """Publication date declared for the page itself; empty when several articles are listed."""
+    in_jsonld = [
+        item["datePublished"]
+        for raw in page.json_ld
+        for item in iter_jsonld(f'<script type="application/ld+json">{raw}</script>')
+        if isinstance(item.get("datePublished"), str)
+        and any(
+            str(kind).lower() in ARTICLE_TYPES
+            for kind in (item["@type"] if isinstance(item.get("@type"), list) else [item.get("@type")])
+        )
+    ]
+    for dates in ([page.declared_date], in_jsonld, page.published):
+        declared = {clean_text(date, 80) for date in dates if date.strip()}
+        if declared:  # the same day can be written with and without the time
+            return max(sorted(declared), key=len) if len({date[:10] for date in declared}) == 1 else ""
+    return ""
 
 
 def extract_title(markup: str) -> str:
@@ -515,19 +552,43 @@ def _bs4_or_regex_fallback(markup: str) -> ArticleContent:
     return ArticleContent(title=title, text=text, method="bs4")
 
 
+def _extract_text(markup: str, url: str) -> ArticleContent:
+    for candidate in (_try_trafilatura(markup, url), _try_readability(markup)):
+        if candidate and candidate.text:
+            return candidate
+    return _bs4_or_regex_fallback(markup)
+
+
 def extract_article(markup: str, url: str) -> ArticleContent:
     if not markup.strip():
         return ArticleContent(title=None, text="", method="empty")
-    for candidate in (_try_trafilatura(markup, url), _try_readability(markup)):
-        if candidate and candidate.text:
-            title = better_title_from_markup(markup, candidate.title) or candidate.title or extract_title(markup) or None
-            return ArticleContent(title=title, text=candidate.text, method=candidate.method)
-    fallback = _bs4_or_regex_fallback(markup)
+    prepared = prepare_markup(markup)
+    article = _extract_text(prepared.markup, url)
+    text = article.text
+    if prepared.tables:
+        text = merge_tables(text, _extract_text(prepared.marked, url).text, prepared.tables)
+    title = better_title_from_markup(markup, article.title) or article.title or extract_title(markup) or None
     return ArticleContent(
-        title=better_title_from_markup(markup, fallback.title) or fallback.title,
-        text=fallback.text,
-        method=fallback.method,
+        title=title,
+        text=text,
+        method=article.method,
+        tables_read=prepared.tables_read,
+        tables_left_out=mostly_missing(text, prepared.left_out) if prepared.left_out else 0,
+        page=scan_page(markup),
     )
+
+
+def article_unusable_reason(article: ArticleContent) -> str | None:
+    """Judge the prose first: tables must neither trigger nor hide a wall page."""
+    prose = without_table_rows(article.text) or article.text
+    reason = article_boilerplate_reason(article.title, prose)
+    if reason in {"short error page", "domain/title-only stub"}:
+        reason = article_boilerplate_reason(article.title, article.text)
+    return reason
+
+
+def article_size(article: ArticleContent) -> int:
+    return text_size(article.page or PageScan(), article.text, article.title)
 
 
 def extract_pdf(data: bytes) -> PdfContent:
@@ -613,6 +674,7 @@ def summarize_content(
     max_chars: int,
     *,
     warnings: list[str],
+    local_text: str | None = None,
     url: str = "",
     title: str | None = None,
     content_type: str = "article",
@@ -641,7 +703,7 @@ def summarize_content(
                 return _trim(summary, max_chars)
         except Exception as exc:
             warnings.append(f"external summary provider failed; using local extractive summary: {exc}")
-    return extractive_summary(text, max_chars)
+    return extractive_summary(text if local_text is None else local_text, max_chars)
 
 
 def article_boilerplate_reason(title: str | None, text: str) -> str | None:
@@ -1060,8 +1122,8 @@ def read_url(
         if is_generic_title(article.title) or "legifrance.gouv.fr" in normalize_domain(resource.final_url):
             first_line = next((line.strip(" -") for line in article.text.splitlines() if line.strip(" -")), "")
             if first_line.lower().startswith("article "):
-                article = ArticleContent(title=_trim(first_line, 180), text=article.text, method=article.method)
-        reason = article_boilerplate_reason(article.title, article.text)
+                article = replace(article, title=_trim(first_line, 180))
+        reason = article_unusable_reason(article)
 
         # Second-stage fallback: many publishers return HTTP 200
         # with only a subscriber teaser/cookie wall. Treat that as a failed
@@ -1080,7 +1142,7 @@ def read_url(
             )
             if browser_resource is not None:
                 browser_article = extract_article(browser_resource.text, browser_resource.final_url)
-                browser_reason = article_boilerplate_reason(browser_article.title, browser_article.text)
+                browser_reason = article_unusable_reason(browser_article)
                 if not browser_reason:
                     resource = browser_resource
                     article = browser_article
@@ -1092,7 +1154,7 @@ def read_url(
                 archive_resource = _try_archive_resource(url, timeout=timeout, max_bytes=max_bytes, archive_fallback=archive_fallback, warnings=warnings)
                 if archive_resource is not None:
                     archive_article = extract_article(archive_resource.text, archive_resource.final_url)
-                    archive_reason = article_boilerplate_reason(archive_article.title, archive_article.text)
+                    archive_reason = article_unusable_reason(archive_article)
                     if not archive_reason:
                         resource = archive_resource
                         article = archive_article
@@ -1105,7 +1167,7 @@ def read_url(
             archive_resource = _try_archive_resource(url, timeout=timeout, max_bytes=max_bytes, archive_fallback=archive_fallback, warnings=warnings)
             if archive_resource is not None:
                 archive_article = extract_article(archive_resource.text, archive_resource.final_url)
-                archive_reason = article_boilerplate_reason(archive_article.title, archive_article.text)
+                archive_reason = article_unusable_reason(archive_article)
                 if not archive_reason:
                     resource = archive_resource
                     article = archive_article
@@ -1120,10 +1182,34 @@ def read_url(
             if social_platform:
                 payload["platform"] = social_platform
             return payload
+
+        page = article.page or scan_page(resource.text)
+        rendered = fetch_method in {"cloak", "cloak-profile", "browser"}
+        nothing = almost_nothing_read(page, article_size(article), browser=rendered)
+        if nothing and browser_fallback and not rendered and fetch_method != "archive":
+            browser_resource = _try_browser_resource(
+                url,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                browser_fallback=browser_fallback,
+                browser_profile_dir=browser_profile_dir,
+                browser_post_load_wait_ms=browser_post_load_wait_ms,
+                browser_max_concurrency=max(1, int(browser_max_concurrency or 1)),
+                warnings=warnings,
+                allow_browser=allow_browser,
+            )
+            if browser_resource is not None:
+                browser_article = extract_article(browser_resource.text, browser_resource.final_url)
+                if not article_unusable_reason(browser_article) and article_size(browser_article) > article_size(article):
+                    resource, article = browser_resource, browser_article
+                    fetch_method = _fetch_method(resource)
+                    page = article.page or scan_page(resource.text)
+                nothing = almost_nothing_read(page, article_size(article), browser=True)
         summary = summarize_content(
             article.text,
             max_chars,
             warnings=warnings,
+            local_text=text_for_summary(article.text),
             url=resource.final_url,
             title=article.title,
             content_type="article",
@@ -1136,8 +1222,22 @@ def read_url(
             warnings.append(f"local extractive summary (method={article.method})")
         elif any(w.startswith("external summary provider failed;") for w in warnings):
             warnings.append(f"local extractive summary (method={article.method})")
+        missing = [nothing] if nothing else missing_parts(
+            page,
+            article.text,
+            article_size(article),
+            tables_read=article.tables_read,
+            tables_left_out=article.tables_left_out,
+        )
+        warnings.extend(f"incomplete read: {item}" for item in missing)
+        next_page = next_page_url(page.links, resource.final_url)
+        if next_page:
+            warnings.append(f"more pages exist, only this one was read (next: {next_page})")
         _record_final_strategy(strategy_cache_path, url, resource)
-        payload = {"url": resource.final_url, "content_type": "article", "title": article.title or extract_title(resource.text) or None, "summary": summary, "length": max_chars, "fetch_method": fetch_method, "status": "ok" if summary else "partial", "warnings": warnings, "image_url": extract_image_url(resource.text) or None}
+        payload = {"url": resource.final_url, "content_type": "article", "title": article.title or extract_title(resource.text) or None, "summary": summary, "length": max_chars, "fetch_method": fetch_method, "status": "ok" if summary and not nothing else "partial", "warnings": warnings, "image_url": extract_image_url(resource.text) or None}
+        published_at = extract_published_at(page)
+        if published_at:
+            payload["published_at"] = published_at
         if include_content:
             payload["content"] = article.text
         if social_platform:
