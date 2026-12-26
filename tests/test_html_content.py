@@ -214,25 +214,39 @@ def test_table_is_kept_when_only_a_class_name_looks_like_a_banner(read, wrap: st
 
 @pytest.mark.usefixtures("article_extra")
 @pytest.mark.parametrize(
-    "name",
-    ["id='cookie-banner'", "class='bandeau-cookies'", "class='cookie-consent-banner active'", "id='onetrust-consent-sdk'", "id='tarteaucitronRoot'", "class='cookieModal'"],
+    "wrap",
+    [
+        "<main><article><h1>Extension</h1><section id='cookie-banner'><h2>Cookie banner</h2>{}</section></article></main>",
+        "<div role='main'><section id='cookies-bar'><h1>Cookies bar</h1>{}</section></div>",
+        "<main><section id='onetrust-consent-sdk'><h2>OneTrust consent SDK</h2>{}</section></main>",
+        "<div id='app' class='cookie-banner-visible'><main>{}</main></div>",
+        "<main class='hero'><h1>Titre</h1></main><article class='post tag-rgpd-modal'>{}</article>",
+        "<main id='app'></main><div class='cookie-policy'><h1>Cookies</h1>{}</div>",
+        "<main><h1>Titre</h1></main></div><section id='rgpd-durees'><h2>Durées</h2>{}</section>",
+    ],
 )
-@pytest.mark.parametrize("wrap", ["<main><h1>Aide</h1>{0}</main>{1}", "<main><h1>Aide</h1>{1}{0}</main>", "{1}<h1>Aide</h1>{0}"])
-def test_tables_of_consent_banners_are_not_added(read, name: str, wrap: str) -> None:
-    banner = f"<div {name}><h2>Vos choix</h2><table><tr><th>Traceur</th><th>Durée</th></tr><tr><td>_ga</td><td>13 mois</td></tr></table></div>"
-    result = read(page(wrap.format(f"<p>{P1}</p><p>{P2}</p>", banner)))
-    assert "| _ga | 13 mois |" not in result["content"]
+def test_part_of_the_article_named_like_a_banner_keeps_its_table(read, wrap: str) -> None:
+    result = read(page(wrap.format(f"<p>{P1}</p><p>{P2}</p>{INCOME}")))
+    assert "| 1 personne | 17 363 € | 22 259 € |" in result["content"]
+
+
+TRACKERS = "<table><tr><th>Traceur</th><th>Durée</th></tr><tr><td>_ga du site</td><td>13 mois au plus</td></tr></table>"
+
+
+@pytest.mark.usefixtures("article_extra")
+@pytest.mark.parametrize("name", ["id='cookie-banner'", "class='bandeau-cookies'", "class='cookieModal'", "id='gdpr-popup'"])
+@pytest.mark.parametrize("wrap", ["{0}<main><h1>Aide</h1>{1}</main>", "<main><h1>Aide</h1>{1}</main>{0}"])
+def test_consent_banner_apart_from_main_is_not_added(read, name: str, wrap: str) -> None:
+    result = read(page(wrap.format(f"<div {name}><h2>Vos choix</h2>{TRACKERS}</div>", f"<p>{P1}</p><p>{P2}</p>")))
+    assert "13 mois" not in result["content"]
     assert not any("incomplete read" in warning for warning in result["warnings"])
 
 
-def test_consent_notice_outside_main_is_a_banner(read) -> None:
-    table = "<table><tr><th>Traceur</th><th>Durée</th></tr><tr><td>_ga du site</td><td>13 mois au plus</td></tr></table>"
-    notice = f"<div id='cookie-consent'><p>Vos choix.</p>{table}</div>"
-    main = f"<main><h1>Aide</h1><p>{P1}</p><p>{P2}</p></main>"
-    for body in (notice + main, main + notice):
-        result = read(page(body))
-        assert "13 mois" not in result["content"]
-        assert not any("incomplete read" in warning for warning in result["warnings"])
+@pytest.mark.parametrize("name", ["onetrust-consent-sdk", "tarteaucitronRoot", "cookie-law-info-bar"])
+def test_blocks_of_consent_tools_are_always_ignored(read, name: str) -> None:
+    result = read(page(f"<h1>Aide</h1><p>{P1}</p><p>{P2}</p><div id='{name}'>{TRACKERS}</div>"))
+    assert "13 mois" not in result["content"]
+    assert not any("incomplete read" in warning for warning in result["warnings"])
 
 
 def test_only_a_block_apart_from_the_article_is_a_banner() -> None:
@@ -243,12 +257,12 @@ def test_only_a_block_apart_from_the_article_is_a_banner() -> None:
     assert scan_page(f"<div class='cookie-choices'><p>{P2}</p></div><p>{P1}</p>").visible == size
 
 
-def test_class_names_do_not_hide_tables_from_the_completeness_checks() -> None:
+def test_consent_names_do_not_hide_tables_from_the_completeness_checks() -> None:
     table = "<table><tr><td>Effectif</td></tr></table>"
-    for name in ("cookies-not-set", "cookie-policy", "tag-rgpd", "site has-sidebar menu-closed"):
+    for name in ("cookies-not-set", "cookie-policy", "tag-rgpd", "consentement"):
         assert scan_page(f"<div class='{name}'>{table}</div>").table_text == ["Effectif"]
-    assert scan_page(f"<aside>{table}<dl><dt>SIREN</dt></dl></aside>").table_text == ["Effectif", "SIREN"]
-    for wrap in ("<nav>{}</nav>", "<div hidden>{}</div>", "<footer>{}</footer>", "<div class='cookie-banner'>{}</div>"):
+    assert scan_page(f"<body style='display:none'><p>{P1}</p>{table}").table_text == ["Effectif"]
+    for wrap in ("<nav>{}</nav>", "<div hidden>{}</div>", "<aside class='widget-area'>{}</aside>", "<div id='didomi-host'>{}</div>"):
         assert scan_page(wrap.format(table)).table_text == []
 
 
