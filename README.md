@@ -214,7 +214,7 @@ The text that was read stays in `summary` and `content`. The browser fallback is
 Other gaps keep `status: ok` and add an `incomplete read: …` warning:
 
 - less than 15% of the visible text of a page of 1,500 characters or more was extracted;
-- a table of the page is missing from the text, or the `article` extra that reads tables is not installed.
+- a table of the page (menus, consent banners and hidden blocks aside) is missing from the text, or the `article` extra that reads tables is not installed.
 
 When a page is one numbered part of a longer list, a `more pages exist…` warning gives the next URL; the reader does not follow it.
 

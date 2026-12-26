@@ -29,7 +29,19 @@ _BLOCKS = {
 }
 _SKIPPED_IN_CELLS = {"script", "style", "noscript", "template", "button", "select", "textarea", "svg"}
 _NOISE_CLASS = re.compile(r"(?:^|[\s_-])(?:nav|navbox|navigation|calendar|datepicker|breadcrumbs?)(?:$|[\s_-])", re.I)
+# For the count of visible text: missing some of it is safer than blaming a read for a long banner.
 _CONSENT_NAME = re.compile(r"cookie|consent|gdpr|rgpd|onetrust|didomi|tarteaucitron", re.I)
+# For tables, whole names of consent banners only. "tag-rgpd", "cookie-policy" or "cookies-not-set" say nothing of the kind,
+# and "cookie-notice" is also the name of a policy page: it is a banner only when it stands outside <main>.
+_BANNER_NAME = re.compile(
+    r"(?:^|\s)(?:"
+    r"(?:cookies?|consent|gdpr|rgpd)[_-]?(?:(?:cookies?|consent|notice|law|settings)[_-]?)?(?:banner|bar|popup|popin|modal|overlay|dialog)"
+    r"|(?:bandeau|banner|bar|popup|popin|modal)[_-]?(?:cookies?|consent|gdpr|rgpd)"
+    r"|onetrust-(?:consent|banner|pc)-sdk|didomi-(?:host|popup|notice)|tarteaucitron(?:root|alertbig|services)?|cybotcookiebotdialog"
+    r")(?=$|\s)",
+    re.I,
+)
+_NOTICE_NAME = re.compile(r"(?:^|\s)(?:cookies?|gdpr|rgpd)[_-]?(?:consent|notice|law|info|message|settings)(?=$|\s)", re.I)
 _MAX_SPAN = 200
 _MAX_HEADER_ROWS = 5
 _MAX_NESTING = 5
@@ -145,10 +157,10 @@ class _PageTables:
         self._outer = {table: next(table.iterancestors("table"), None) for table in self.tables}
         self._holds_table = {outer for outer in self._outer.values() if outer is not None}
         self._noise: dict[Any, bool] = {}
-        self._holds_content: set[Any] = set()  # blocks around the article, whatever their class names say
-        for node in root.iter("h1", "main", "article"):
-            while node is not None and node not in self._holds_content:
-                self._holds_content.add(node)
+        self._around_main: set[Any] = set()
+        for node in root.iter("main"):
+            while node is not None and node not in self._around_main:
+                self._around_main.add(node)
                 node = node.getparent()
         self._layout: dict[Any, bool] = {}
         self._budget = _REPEAT_BUDGET
@@ -221,20 +233,14 @@ class _PageTables:
         if node.tag in {"nav", "template", "noscript"} or node.get("role") == "navigation":
             return True
         if node.tag in {"header", "footer"}:  # those of the article may hold data; those of the site may not
-            return not self._in_article(node)
+            return next(node.iterancestors("article", "main"), None) is None
         if "hidden" in node.attrib or "display:none" in (node.get("style") or "").replace(" ", "").lower():
             return True
-        # Themes copy tags and settings into class names ("tag-rgpd", "cookies-not-set"): only a block
-        # apart from the article can be a consent banner.
-        return (
-            bool(_CONSENT_NAME.search(f"{node.get('class') or ''} {node.get('id') or ''}"))
-            and node not in self._holds_content
-            and not self._in_article(node)
-        )
-
-    @staticmethod
-    def _in_article(node: Any) -> bool:
-        return next(node.iterancestors("article", "main"), None) is not None
+        name = f"{node.get('class') or ''} {node.get('id') or ''}"
+        if _BANNER_NAME.search(name):
+            return True
+        apart = self._around_main and node not in self._around_main and next(node.iterancestors("main"), None) is None
+        return bool(apart and _NOTICE_NAME.search(name))
 
     def _is_noise(self, table: Any) -> bool:
         return self._in_noise(table) or bool(_NOISE_CLASS.search(f"{table.get('class') or ''} {table.get('id') or ''}"))
@@ -432,9 +438,11 @@ class PageScan(HTMLParser):
         self.links: list[str] = []
         self.declared_date = ""
         self.published: list[str] = []
-        self._stack: list[tuple[str, bool, bool, bool]] = []  # tag, aside, other item, date block
+        self._stack: list[tuple[str, bool, bool, bool, bool]] = []  # tag, away, aside, other item, date block
         self._open: Counter[str] = Counter()
-        self._banner: int | None = None  # depth of the block taken for a consent banner
+        self._consent: int | None = None  # depth of the block whose name evokes consent
+        self._notice = False  # that block is a consent notice standing outside <main>
+        self.has_main = False
         self._before = ""  # end of the text just read
         self._script_type = ""
 
@@ -442,7 +450,7 @@ class PageScan(HTMLParser):
         values = {key: value or "" for key, value in attrs}
         if self._open["head"] and tag not in _HEAD_TAGS and not self._open["noscript"]:
             self.handle_endtag("head")  # </head> is optional in HTML
-        _, aside, other, date_block = self._stack[-1] if self._stack else ("", False, False, False)
+        _, away, aside, other, date_block = self._stack[-1] if self._stack else ("", False, False, False, False)
         if tag == "script":
             self._script_type = values.get("type", "").lower()
             self.has_script = self.has_script or "json" not in self._script_type
@@ -451,15 +459,24 @@ class PageScan(HTMLParser):
         elif tag == "meta" and values.get("property", "").lower() == "article:published_time":
             self.declared_date = self.declared_date or values.get("content", "")
         name = f"{values.get('class', '')} {values.get('id', '')}"
+        in_article = self._open["main"] or self._open["article"]
+        away = (  # menus, site header and footer, banners and hidden blocks: their tables are not missed
+            away
+            or tag in _NOT_SHOWN | {"nav", "a"}
+            or (tag in {"header", "footer"} and not in_article)
+            or (tag == "dialog" and "open" not in values)
+            or _is_hidden(values)
+            or (tag not in {"html", "body"} and bool(_BANNER_NAME.search(name)))
+        )
         if tag in {"h1", "main", "article"}:
-            self._banner = None  # it wraps the article: not a banner
-        elif self._banner is None and not self._open["main"] and not self._open["article"] and tag not in _VOID | {"html", "body"}:
-            self._banner = len(self._stack) if _CONSENT_NAME.search(name) else None
+            self._consent = None  # it wraps the article: not a banner
+        elif self._consent is None and not in_article and tag not in _VOID | {"html", "body"}:
+            self._consent = len(self._stack) if _CONSENT_NAME.search(name) else None
+            self._notice = self.has_main and bool(_NOTICE_NAME.search(name))
         if tag == "main":  # whatever the wrapper is called
-            aside = _is_hidden(values)
+            aside = away
         elif tag not in {"html", "body", "article"}:
-            closed_dialog = tag == "dialog" and "open" not in values
-            aside = aside or tag in _NOT_CONTENT or closed_dialog or _is_hidden(values) or bool(_NOT_CONTENT_NAME.search(name))
+            aside = aside or away or tag in _NOT_CONTENT or bool(_NOT_CONTENT_NAME.search(name))
             other = other or tag in {"nav", "footer", "aside"} or bool(_OTHER_ITEM_NAME.search(name))
             date_block = date_block or "wp-block-post-date" in name
         if tag == "time" and not other:
@@ -475,7 +492,7 @@ class PageScan(HTMLParser):
                 self.published.append(values.get("datetime", ""))
         if tag in _VOID:
             return
-        self._stack.append((tag, aside, other, date_block))
+        self._stack.append((tag, away, aside, other, date_block))
         self._open[tag] += 1
 
     def handle_endtag(self, tag: str) -> None:
@@ -484,8 +501,8 @@ class PageScan(HTMLParser):
         while self._stack:
             name = self._stack.pop()[0]
             self._open[name] -= 1
-            if self._banner is not None and len(self._stack) <= self._banner:
-                self._banner = None
+            if self._consent is not None and len(self._stack) <= self._consent:
+                self._consent = None
             if name == tag:
                 return
 
@@ -505,15 +522,17 @@ class PageScan(HTMLParser):
         if any(self._open[tag] for tag in _NOT_SHOWN):
             return
         self._before = text[-40:]
-        if self._banner is not None or (self._stack and self._stack[-1][1]):
-            return
-        self.visible += len(text)
-        if self._open["td"] or self._open["th"]:
+        _, away, aside, *_ = self._stack[-1] if self._stack else ("", False, False)
+        notice = self._consent is not None and self._notice
+        if not away and not notice and (self._open["td"] or self._open["th"] or (self._open["dl"] and self._open["aside"])):
             self.table_text.append(text)
+        if not aside and self._consent is None:
+            self.visible += len(text)
 
 
 def scan_page(markup: str) -> PageScan:
     scan = PageScan()
+    scan.has_main = re.search(r"<main\b", markup[:_SCAN_CHARS], re.I) is not None
     try:
         scan.feed(markup[:_SCAN_CHARS])
         scan.close()

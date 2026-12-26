@@ -196,6 +196,14 @@ def test_link_bars_and_hidden_tables_are_not_reported(read, table: str) -> None:
         "<article class='post category-juridique tag-rgpd'>{}</article>",
         "<div id='page' class='site cookies-not-set'><h1>Aide</h1>{}</div>",
         "<main><h1>Politique de cookies</h1><div class='cookie-policy'>{}</div></main>",
+        "<header><h1>Cookies</h1></header><div class='cookie-policy'>{}</div>",
+        "<div id='contenu'><h1>Données personnelles</h1><section id='rgpd-durees'><h2>Durées</h2>{}</section></div>",
+        "<div class='cookie-policy'><h1>Cookies</h1><div class='cookie-table'>{}</div></div>",
+        "<div id='page' class='site cookies-not-set cookie-bar-visible'><h2>Aide</h2>{}</div>",
+        "<div class='consentement'>{}</div>",
+        "<div class='cookie-notice'>{}</div>",
+        "<main><section id='cookie-notice'>{}</section></main>",
+        "<div class='cookie-notice'><main>{}</main></div>",
         "<article>{}</article>",
     ],
 )
@@ -204,11 +212,49 @@ def test_table_is_kept_when_only_a_class_name_looks_like_a_banner(read, wrap: st
     assert "| 1 personne | 17 363 € | 22 259 € |" in result["content"]
 
 
+@pytest.mark.usefixtures("article_extra")
+@pytest.mark.parametrize(
+    "name",
+    ["id='cookie-banner'", "class='bandeau-cookies'", "class='cookie-consent-banner active'", "id='onetrust-consent-sdk'", "id='tarteaucitronRoot'", "class='cookieModal'"],
+)
+@pytest.mark.parametrize("wrap", ["<main><h1>Aide</h1>{0}</main>{1}", "<main><h1>Aide</h1>{1}{0}</main>", "{1}<h1>Aide</h1>{0}"])
+def test_tables_of_consent_banners_are_not_added(read, name: str, wrap: str) -> None:
+    banner = f"<div {name}><h2>Vos choix</h2><table><tr><th>Traceur</th><th>Durée</th></tr><tr><td>_ga</td><td>13 mois</td></tr></table></div>"
+    result = read(page(wrap.format(f"<p>{P1}</p><p>{P2}</p>", banner)))
+    assert "| _ga | 13 mois |" not in result["content"]
+    assert not any("incomplete read" in warning for warning in result["warnings"])
+
+
+def test_consent_notice_outside_main_is_a_banner(read) -> None:
+    table = "<table><tr><th>Traceur</th><th>Durée</th></tr><tr><td>_ga du site</td><td>13 mois au plus</td></tr></table>"
+    notice = f"<div id='cookie-consent'><p>Vos choix.</p>{table}</div>"
+    main = f"<main><h1>Aide</h1><p>{P1}</p><p>{P2}</p></main>"
+    for body in (notice + main, main + notice):
+        result = read(page(body))
+        assert "13 mois" not in result["content"]
+        assert not any("incomplete read" in warning for warning in result["warnings"])
+
+
 def test_only_a_block_apart_from_the_article_is_a_banner() -> None:
     size = len(P1)
     assert scan_page(f"<div class='cookies-not-set'><h1></h1><p>{P1}</p></div>").visible == size
     assert scan_page(f"<main><div class='cookie-policy'><p>{P1}</p></div></main>").visible == size
     assert scan_page(f"<div class='cookie-banner'><p>{P2}</p></div><p>{P1}</p>").visible == size
+    assert scan_page(f"<div class='cookie-choices'><p>{P2}</p></div><p>{P1}</p>").visible == size
+
+
+def test_class_names_do_not_hide_tables_from_the_completeness_checks() -> None:
+    table = "<table><tr><td>Effectif</td></tr></table>"
+    for name in ("cookies-not-set", "cookie-policy", "tag-rgpd", "site has-sidebar menu-closed"):
+        assert scan_page(f"<div class='{name}'>{table}</div>").table_text == ["Effectif"]
+    assert scan_page(f"<aside>{table}<dl><dt>SIREN</dt></dl></aside>").table_text == ["Effectif", "SIREN"]
+    for wrap in ("<nav>{}</nav>", "<div hidden>{}</div>", "<footer>{}</footer>", "<div class='cookie-banner'>{}</div>"):
+        assert scan_page(wrap.format(table)).table_text == []
+
+
+def test_long_consent_text_is_not_a_missing_part(read) -> None:
+    result = read(page(f"<h1>Horaires</h1><p>{P1}</p><div class='cookie-choices'>" + f"<div>{P2}</div>" * 30 + "</div>"))
+    assert not any("small part" in warning for warning in result["warnings"])
 
 
 @pytest.mark.usefixtures("article_extra")
